@@ -297,97 +297,95 @@ def ec_ice_optics_sw(rei:torch.Tensor, ng:int=4):
     return k, ssa, g 
 
 
-
-
-def e3sm_cloud_optics_sw(
-    re: torch.Tensor,
-    wavenum_bounds: List[int],
-    band_bounds: List[int],
-    type: str,
-):
+# def e3sm_cloud_optics_sw(
+#     re: torch.Tensor,
+#     wavenum_bounds: List[int],
+#     band_bounds: List[int],
+#     type: str,
+# ):
     
-    # Input: rel (cloud liquid effective radius), ng (number of g-points/bands)
-    # Here we compute cloud optical properties using the Slingo scheme, which uses 4 different bands 
-    # We also inline the mapping of the cloud optical properties in these 4 bands to our g-point discretization
-    # If our gas optics model equals RRTMGP, then this function should give similar results as original E3SM code (links below)
-    # Note the McICA sampling is done outside - here we compute "normalized" cloud optical properties which are later multiplied 
-    # with cloud water paths which are sampled using McICA
-    # Adapted from https://github.com/NVlabs/E3SM/blob/main/components/eam/src/physics/rrtmgp/slingo.F90#L32
-    # https://github.com/NVlabs/E3SM/blob/c92b443306bd8e7c3796ccc9966d43190da992d5/components/eam/src/physics/rrtmgp/radiation.F90#L1290
-    # Slingo look-up-table coefficients in vector form (length 4 equals number of bands)
-    if type=="liquid":
-        coeffs1 = torch.tensor([2.817e-02, 2.682e-02, 2.264e-02, 1.281e-02], dtype=re.dtype, device=re.device)  # A: extinction OD
-        coeffs2 = torch.tensor([1.305,     1.346,     1.454,     1.641    ], dtype=re.dtype, device=re.device)  # B: extinction OD
-        coeffs3 = torch.tensor([-5.62e-08, -6.94e-06, 4.64e-04,  0.201    ], dtype=re.dtype, device=re.device)  # C: single scat albedo
-        coeffs4 = torch.tensor([1.63e-07,  2.35e-05,  1.24e-03,  7.56e-03 ], dtype=re.dtype, device=re.device)  # D: single scat albedo
-        coeffs5 = torch.tensor([0.829,     0.794,     0.754,     0.826    ], dtype=re.dtype, device=re.device)  # E: asymmetry parameter
-        coeffs6 = torch.tensor([2.482e-03, 4.226e-03, 6.560e-03, 4.353e-03], dtype=re.dtype, device=re.device)  # F: asymmetry parameter
-        # print("liq")
-        re_um   = re.clamp(4.2, 16.0)
-    elif type=="ice":
-        coeffs1 = torch.tensor([3.448e-03, 3.448e-03, 3.448e-03, 3.448e-03], dtype=re.dtype, device=re.device)  # a: extinction OD
-        coeffs2 = torch.tensor([2.431,     2.431,     2.431,     2.431    ], dtype=re.dtype, device=re.device)  # b: extinction OD
-        coeffs3 = torch.tensor([1.00e-05,  1.10e-04,  1.861e-02, 0.46658  ], dtype=re.dtype, device=re.device)  # c: single scat albedo
-        coeffs4 = torch.tensor([0.0,       1.405e-05, 8.328e-04, 2.05e-05 ], dtype=re.dtype, device=re.device)  # d: single scat albedo
-        coeffs5 = torch.tensor([0.7661,    0.7730,    0.794,     0.9595   ], dtype=re.dtype, device=re.device)  # e: asymmetry parameter
-        coeffs6 = torch.tensor([5.851e-04, 5.665e-04, 7.267e-04, 1.076e-04], dtype=re.dtype, device=re.device)  # f: asymmetry parameter
-        re_um   = re.clamp(13.0, 130.0)
-        # print("ice")
-    else:
-        raise NotImplementedError("invalid type arg to e3sm_cloud_optics_sw")
+#     # Input: rel (cloud liquid effective radius), ng (number of g-points/bands)
+#     # Here we compute cloud optical properties using the Slingo scheme, which uses 4 different bands 
+#     # We also inline the mapping of the cloud optical properties in these 4 bands to our g-point discretization
+#     # If our gas optics model equals RRTMGP, then this function should give similar results as original E3SM code (links below)
+#     # Note the McICA sampling is done outside - here we compute "normalized" cloud optical properties which are later multiplied 
+#     # with cloud water paths which are sampled using McICA
+#     # Adapted from https://github.com/NVlabs/E3SM/blob/main/components/eam/src/physics/rrtmgp/slingo.F90#L32
+#     # https://github.com/NVlabs/E3SM/blob/c92b443306bd8e7c3796ccc9966d43190da992d5/components/eam/src/physics/rrtmgp/radiation.F90#L1290
+#     # Slingo look-up-table coefficients in vector form (length 4 equals number of bands)
+#     if type=="liquid":
+#         coeffs1 = torch.tensor([2.817e-02, 2.682e-02, 2.264e-02, 1.281e-02], dtype=re.dtype, device=re.device)  # A: extinction OD
+#         coeffs2 = torch.tensor([1.305,     1.346,     1.454,     1.641    ], dtype=re.dtype, device=re.device)  # B: extinction OD
+#         coeffs3 = torch.tensor([-5.62e-08, -6.94e-06, 4.64e-04,  0.201    ], dtype=re.dtype, device=re.device)  # C: single scat albedo
+#         coeffs4 = torch.tensor([1.63e-07,  2.35e-05,  1.24e-03,  7.56e-03 ], dtype=re.dtype, device=re.device)  # D: single scat albedo
+#         coeffs5 = torch.tensor([0.829,     0.794,     0.754,     0.826    ], dtype=re.dtype, device=re.device)  # E: asymmetry parameter
+#         coeffs6 = torch.tensor([2.482e-03, 4.226e-03, 6.560e-03, 4.353e-03], dtype=re.dtype, device=re.device)  # F: asymmetry parameter
+#         # print("liq")
+#         re_um   = re.clamp(4.2, 16.0)
+#     elif type=="ice":
+#         coeffs1 = torch.tensor([3.448e-03, 3.448e-03, 3.448e-03, 3.448e-03], dtype=re.dtype, device=re.device)  # a: extinction OD
+#         coeffs2 = torch.tensor([2.431,     2.431,     2.431,     2.431    ], dtype=re.dtype, device=re.device)  # b: extinction OD
+#         coeffs3 = torch.tensor([1.00e-05,  1.10e-04,  1.861e-02, 0.46658  ], dtype=re.dtype, device=re.device)  # c: single scat albedo
+#         coeffs4 = torch.tensor([0.0,       1.405e-05, 8.328e-04, 2.05e-05 ], dtype=re.dtype, device=re.device)  # d: single scat albedo
+#         coeffs5 = torch.tensor([0.7661,    0.7730,    0.794,     0.9595   ], dtype=re.dtype, device=re.device)  # e: asymmetry parameter
+#         coeffs6 = torch.tensor([5.851e-04, 5.665e-04, 7.267e-04, 1.076e-04], dtype=re.dtype, device=re.device)  # f: asymmetry parameter
+#         re_um   = re.clamp(13.0, 130.0)
+#         # print("ice")
+#     else:
+#         raise NotImplementedError("invalid type arg to e3sm_cloud_optics_sw")
 
-    # RRTMGP bands and g-points:
-    # bnd_limits_gpt
-    # 1,10     | 11,18    | 19,29    | 30,37   | 38,46     | 47,56     | 57,67     | 68,71      | 72,80      |  81,89    | 90, 96    | 97, 102   | 103, 109 | 110, 112 
-    # bnd_limits_wavenumber
-    # 820,2680 | 2680,3250 | 3250,4k | 4k,4650 | 4650,5150 | 5150,6150 | 6150,7700 | 7700,8050  | 8050,12850 | 12850,16k | 16k,22650 | 22650,29k | 29k,38k  | 38k,50k 
-    # in micrometers 
-    # 12.2,3.73| 3.73,3.08 | 3.08,2.5| 2.5,2.15| 2.15,1.94 | 1.94,1.63 | 1.63,1.3  | 1.3,1.24   | 1.24,0.78  | 0.78,0.62 | 0.62,0.44 | 0.44,0.34 | 0.34,0.26| 0.26  0.2 ]
-    # band 1        2         3           4           5         6             7         8              9           10         11          12         13         14
+#     # RRTMGP bands and g-points:
+#     # bnd_limits_gpt
+#     # 1,10     | 11,18    | 19,29    | 30,37   | 38,46     | 47,56     | 57,67     | 68,71      | 72,80      |  81,89    | 90, 96    | 97, 102   | 103, 109 | 110, 112 
+#     # bnd_limits_wavenumber
+#     # 820,2680 | 2680,3250 | 3250,4k | 4k,4650 | 4650,5150 | 5150,6150 | 6150,7700 | 7700,8050  | 8050,12850 | 12850,16k | 16k,22650 | 22650,29k | 29k,38k  | 38k,50k 
+#     # in micrometers 
+#     # 12.2,3.73| 3.73,3.08 | 3.08,2.5| 2.5,2.15| 2.15,1.94 | 1.94,1.63 | 1.63,1.3  | 1.3,1.24   | 1.24,0.78  | 0.78,0.62 | 0.62,0.44 | 0.44,0.34 | 0.34,0.26| 0.26  0.2 ]
+#     # band 1        2         3           4           5         6             7         8              9           10         11          12         13         14
 
-    n_bands = len(wavenum_bounds) - 1
-    # gpt_counts = band_bounds[1:] - band_bounds[0:]
-    bb = band_bounds
-    # ng = int(sum(gpt_counts))
+#     n_bands = len(wavenum_bounds) - 1
+#     # gpt_counts = band_bounds[1:] - band_bounds[0:]
+#     bb = band_bounds
+#     # ng = int(sum(gpt_counts))
 
-    # Convert increasing wavenumber boundaries to gas-band lower edges.
-    # For each gas band [nu_low, nu_high], maximum wavelength is
-    # lambda_max = 10000 / nu_low, with nu in cm^-1 and lambda in micron.
-    nu_low = torch.tensor(
-        list(wavenum_bounds[:-1]),
-        dtype=re.dtype,
-        device=re.device,
-    )
-    wavmax_um = 10000.0 / nu_low
+#     # Convert increasing wavenumber boundaries to gas-band lower edges.
+#     # For each gas band [nu_low, nu_high], maximum wavelength is
+#     # lambda_max = 10000 / nu_low, with nu in cm^-1 and lambda in micron.
+#     nu_low = torch.tensor(
+#         list(wavenum_bounds[:-1]),
+#         dtype=re.dtype,
+#         device=re.device,
+#     )
+#     wavmax_um = 10000.0 / nu_low
 
-    slingo_idx = torch.bucketize(
-        wavmax_um,
-        torch.tensor([0.7, 1.25, 2.38], dtype=re.dtype, device=re.device),
-        right=True,
-    )
-    # above reproduces E3SM ?bug?, in the paper the bounds are 0.25-0.69, 0.69-1.19, 1.19-2.38, 2.38-4
+#     slingo_idx = torch.bucketize(
+#         wavmax_um,
+#         torch.tensor([0.7, 1.25, 2.38], dtype=re.dtype, device=re.device),
+#         right=True,
+#     )
+#     # above reproduces E3SM ?bug?, in the paper the bounds are 0.25-0.69, 0.69-1.19, 1.19-2.38, 2.38-4
 
-    # print("wavenum_bounds", wavenum_bounds, "nu_low", nu_low, "wavmax", "slingo idx", slingo_idx)
+#     # print("wavenum_bounds", wavenum_bounds, "nu_low", nu_low, "wavmax", "slingo idx", slingo_idx)
 
-    # Expand gas-band mapping to g-points if requested.
-    # This preserves the user's gas-optics ordering, assumed to be
-    # increasing wavenumber / decreasing wavelength.
-    repeats = torch.tensor(
-        [bb[i + 1] - bb[i] for i in range(len(bb) - 1)],
-        dtype=torch.long,
-        device=re.device,
-    )
+#     # Expand gas-band mapping to g-points if requested.
+#     # This preserves the user's gas-optics ordering, assumed to be
+#     # increasing wavenumber / decreasing wavelength.
+#     repeats = torch.tensor(
+#         [bb[i + 1] - bb[i] for i in range(len(bb) - 1)],
+#         dtype=torch.long,
+#         device=re.device,
+#     )
 
-    band_to_gpt = torch.repeat_interleave(slingo_idx, repeats)
+#     band_to_gpt = torch.repeat_interleave(slingo_idx, repeats)
 
-    x = torch.stack([coeffs1, coeffs2, coeffs3, coeffs4, coeffs5, coeffs6])
-    y = x[:, band_to_gpt]
+#     x = torch.stack([coeffs1, coeffs2, coeffs3, coeffs4, coeffs5, coeffs6])
+#     y = x[:, band_to_gpt]
 
-    k = y[0] + y[1] / re_um
-    ssa = (1.0 - y[2] - re_um * y[3]).clamp(max=0.999999)
-    g = y[4] + re_um * y[5]
+#     k = y[0] + y[1] / re_um
+#     ssa = (1.0 - y[2] - re_um * y[3]).clamp(max=0.999999)
+#     g = y[4] + re_um * y[5]
 
-    return k, ssa, g     
+#     return k, ssa, g     
 
 
 # class slingo_style_general_liq_cloud_optics_sw:

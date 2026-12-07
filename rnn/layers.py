@@ -13,8 +13,8 @@ import torch.nn.parameter as Parameter
 import torch.nn.functional as F
 from typing import List, Tuple, Final, Optional
 from torch import Tensor
-from models_torch_kernels import GLU
-from models_torch_kernels import *
+# from models_torch_kernels import GLU
+# from models_torch_kernels import *
 import numpy as np 
 from typing import Final 
 import time 
@@ -122,7 +122,6 @@ class LayerPressure(nn.Module):
     
 class PressureThickness(nn.Module):
     def __init__(self,hyai, hybi, name='PressureThickness',
-                  # sp_min=62532.977,sp_max=104871.82,
                   ):
         super(PressureThickness, self).__init__()
         self.nlev = hyai.shape[0] - 1
@@ -167,19 +166,22 @@ def interpolate_tlev_batchfirst(tlay, play, plev):
                                 
     return tlev
 
-class gasopt_mlp(nn.Module):
+class rrtmgp_gasopt_mlp(nn.Module):
     # additional_mlp: Final[bool]
     is_longwave: Final[bool]
     lock_weights: Final[bool]
     change_last_layer: Final[bool]
+    is_rrtmgp: Final[bool]
+    needs_planck_table: Final[bool]
     def __init__(self, device,
                 xmin, xmax, ymean, ystd,
                 nn_w1, nn_w2, nn_w3,
                 nn_b1, nn_b2, nn_b3, 
                 # lock_weights=True,
                 num_outputs_desired,
-                is_longwave=True):
-        super(gasopt_mlp, self).__init__()
+                is_longwave=True,
+                rrtmgp_coeff_file_lw=None):
+        super(rrtmgp_gasopt_mlp, self).__init__()
         self.nx = xmin.shape[0]
         self.ny = ymean.shape[0]
         self.is_longwave=is_longwave
@@ -187,6 +189,7 @@ class gasopt_mlp(nn.Module):
             self.ng = self.ny//2
         else:
             self.ng = self.ny
+        self.is_rrtmgp=True
         self.change_last_layer = False
         if self.ng != num_outputs_desired:
             print("Number of g-points in existing gas optics model doesn't match desired, changing last layer so that ng={}".format(num_outputs_desired))
@@ -247,8 +250,141 @@ class gasopt_mlp(nn.Module):
           if not self.change_last_layer:
             self.mlp3.weight.requires_grad = False; self.mlp3.bias.requires_grad = False
 
-        self.to(device)
+        self.needs_planck_table = self.is_longwave 
 
+        if self.needs_planck_table:
+            if rrtmgp_coeff_file_lw is None:
+                raise ValueError(
+                    "rrtmgp_coeff_file_lw must be provided for the native "
+                    "RRTMGP LW model or a reduced multi-band LW model"
+                )
+
+            with xr.open_dataset(rrtmgp_coeff_file_lw) as ds:
+                totplnk = np.asarray(ds["totplnk"].values, dtype=np.float32)
+                temp_ref = np.asarray(ds["temp_ref"].values, dtype=np.float32)
+                if self.is_rrtmgp:
+                    bnd_limits_gpt = np.asarray(
+                        ds["bnd_limits_gpt"].values, dtype=np.int64
+                    )
+
+            # totplnk shape: (nband=16, ntemp=196)
+            self.nbnd_lw = totplnk.shape[0]
+            ntemp_planck = totplnk.shape[1]
+            self.register_buffer("totplnk", torch.from_numpy(totplnk))
+
+            self.temp_ref_min_planck = float(temp_ref[0])
+            self.temp_ref_max_planck = float(temp_ref[-1])
+            self.totplnk_delta = (
+                (self.temp_ref_max_planck - self.temp_ref_min_planck)
+                / float(ntemp_planck - 1)
+            )
+
+            print(
+                f"LW Planck lookup: Tmin={self.temp_ref_min_planck}, "
+                f"Tmax={self.temp_ref_max_planck}, "
+                f"dT={self.totplnk_delta}, "
+                f"shape={totplnk.shape}"
+            )
+
+            if self.is_rrtmgp:
+                # bnd_limits_gpt is (16, 2), 1-based inclusive in the RRTMGP file.
+                # Build zero-based g-point -> native LW band mapping.
+                gpt_to_band = np.empty(self.ng, dtype=np.int64)
+                for ibnd, (gpt_start, gpt_end) in enumerate(bnd_limits_gpt):
+                    i0 = int(gpt_start) - 1
+                    i1 = int(gpt_end)
+                    gpt_to_band[i0:i1] = ibnd
+                self.register_buffer("gpt_to_band", torch.from_numpy(gpt_to_band))
+
+            else:
+                ref_bounds = self.rrtmgp_bounds
+                model_bounds = self.band_bounds
+                print("ref bounds", ref_bounds, "model bounds", model_bounds)
+
+                grouped_totplnk = []
+                for ib in range(len(ref_bounds) - 1):
+                    g0 = ref_bounds[ib]
+                    g1 = ref_bounds[ib + 1]
+                    i0 = RRTMGP_GPT_BOUNDS_LW.index(g0)
+                    i1 = RRTMGP_GPT_BOUNDS_LW.index(g1)
+                    grouped_totplnk.append(self.totplnk[i0:i1].sum(dim=0))
+
+                self.register_buffer(
+                    "totplnk_model_bands",
+                    torch.stack(grouped_totplnk, dim=0),
+                )
+
+                model_gpt_to_band = torch.empty(self.ng, dtype=torch.long)
+                for ib in range(len(model_bounds) - 1):
+                    model_gpt_to_band[model_bounds[ib]:model_bounds[ib + 1]] = ib
+                self.register_buffer("model_gpt_to_band", model_gpt_to_band)
+
+                print(
+                    "Reduced LW Planck bands:", ref_bounds,
+                    "learned g-point bounds:", model_bounds,
+                    "grouped totplnk shape:", tuple(self.totplnk_model_bands.shape),
+                )
+                
+        self.to(device)
+  
+    def interpolate_totplnk(self, temperature: torch.Tensor, table: torch.Tensor | None = None) -> torch.Tensor:
+        """
+        Interpolate RRTMGP total Planck irradiance by band.
+
+        Parameters
+        ----------
+        temperature
+            Any shape (...), in K.
+
+        Returns
+        -------
+        planck_band
+            Shape (..., nbnd_lw), in the same units as totplnk.
+        """
+        if self.needs_planck_table:
+          if table is None:
+              table = self.totplnk
+
+          # Match the lookup-table range.
+          T = torch.clamp(
+              temperature,
+              min=self.temp_ref_min_planck,
+              max=self.temp_ref_max_planck,
+          )
+
+          # Floating-point location in the 196-point table.
+          fidx = (
+              (T - self.temp_ref_min_planck)
+              / self.totplnk_delta
+          )
+
+          idx0 = torch.floor(fidx).long()
+          idx0 = torch.clamp(idx0, 0, table.shape[1] - 2)
+
+          idx1 = idx0 + 1
+          frac = fidx - idx0.to(fidx.dtype)
+
+          # table: (nband, ntemp)
+          #
+          # Indexing by idx0 gives:
+          #     (nband, ...)
+          p0 = table[:, idx0]
+          p1 = table[:, idx1]
+
+          frac = frac.unsqueeze(0)
+
+          planck = p0 + frac * (p1 - p0)
+          # RRTMGP totplnk contains band-integrated Planck radiance.
+          # Convert radiance to hemispheric irradiance/flux:
+          #     F_band = pi * B_band
+          planck = torch.pi * planck
+          # Move band dimension from first to last:
+          #     (nband, ...) -> (..., nband)
+          # dims = list(range(1, planck.ndim)) + [0]
+          return planck.movedim(0, -1) #planck.permute(*dims)
+        else:
+          return temperature # dummy
+        
     def forward(self, x, col_dry):
         x = self.mlp1(x)
         x = self.softsign(x)

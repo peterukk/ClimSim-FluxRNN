@@ -13,7 +13,7 @@ from layers import * #LayerPressure, LevelPressure
 import torch.nn.functional as F
 from typing import List, Tuple, Final, Optional
 from torch import Tensor
-from models_torch_kernels import *
+from .models_torch_kernels import *
 import numpy as np 
 from typing import Final 
 from omegaconf import DictConfig, OmegaConf

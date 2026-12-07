@@ -26,6 +26,7 @@ batch_size_val: 384
 val_epoch_start: 0
 
 model_file_checkpoint: ""
+# option to only load model weights from a file, but not the optimizer state
 only_load_model: false
 retrain_det_model: false
 
@@ -35,7 +36,7 @@ crps_start_epoch: 0
 ar_noise_mode: 0
 ar_tau: 0.85
 
-mp_mode: 0
+mp_mode: 1
 predict_fluxes: false
 input_norm_per_level: true
 output_norm_per_level: true
@@ -61,11 +62,11 @@ loss_fn_type: huber
 crps_sumvar: true
 use_energy_loss: true
 # w_hcon: 1.0e-05
-w_hcon: 6.0e-06
+w_hcon: 2.5e-05
 use_water_loss: true
-w_wcon: 6.0e7
+w_wcon: 1.0e7 
 use_rh_loss: false 
-w_rh: 0.5
+w_rh: 4.0
 use_cloudpath_loss: false 
 w_cld: 1.0e8
 use_bias_loss: false
@@ -77,7 +78,7 @@ w_qvpos: 1e-3
 use_qn_positivity_loss: false 
 w_qnpos: 1e-3
 use_neg_precip_loss: false 
-w_precip_neg: 1e-7
+w_precip_neg: 5e-5
 use_precip_gel_loss: false 
 w_precgel: 0.001
 gel_lambda_prec: 20.0
@@ -138,7 +139,7 @@ lr_gamma: 0.95
 save_model: true
 use_wandb: true
 num_epochs: 100
-lr: 0.001
+lr: 0.0007
 timestepped_optimizer: false
 mp_autocast: false
 use_scaler: true
@@ -147,7 +148,7 @@ timestep_scheduling: true
 optimizer: soap
 #optimizer: adamwschedulefree
 rollout_schedule:
-- 1
+- 2
 - 2
 - 3
 - 3

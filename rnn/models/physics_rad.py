@@ -12,6 +12,458 @@ from typing import List, Tuple, Final, Optional
 
 # from settings import disable_compile
 
+class mlp_gasopt_inlined_processing(nn.Module):
+    """
+    Gas optics neural networks: differs from GasOpticsMLP in that the post-processing is inlined.
+    This version if meant for training new gas optics in which case we don't have output normalisation coefficients (do_norm=false),
+    but it can also used with pre-trained gas optics model, in which case output scaling coefficients, weights (nn_w1,..) and 
+    solar_source must be provided.
+    If we are training a new model from scratch, ny (number of g-points) and nh (hidden neurons) are hyperparameters.
+    """
+    lock_weights: Final[bool]
+    do_norm: Final[bool]
+    is_rrtmgp: Final[bool]
+    monotonic_prior: Final[bool]
+    is_longwave: Final[bool]
+    # extra_layer: Final[bool]
+    do_final_tau_sigmoid: Final[bool]
+    has_layer3: Final[bool]
+    has_layer4: Final[bool]
+    has_layer5: Final[bool]
+    needs_planck_table: Final[bool]
+    def __init__(self, device, 
+                xmin, xmax, ymean=None, ystd=None,
+                nn_w1=None, nn_w2=None, nn_w3=None,
+                nn_b1=None, nn_b2=None, nn_b3=None, 
+                solar_source=None,
+                lock_weights = True,
+                do_norm=False,
+                ng=16, # number of spectral terms
+                num_layers=2, # number of hidden layers
+                nh=32, # number of neurons in each hidden layer
+                band_bounds=None,
+                rrtmgp_bounds_in=None, 
+                wavenum_splits_in=None,
+                is_longwave=None,
+                rrtmgp_coeff_file_lw=None):
+        super(mlp_gasopt_inlined_processing, self).__init__()
+        self.nx = xmin.shape[0]
+        self.use_fp16: bool = True  # Set False for pure FP32
+        self.do_norm = False
+        self.monotonic_prior=False
+        self.do_final_tau_sigmoid=True
+        if is_longwave is not None:
+          self.is_longwave=is_longwave 
+        else:
+          if solar_source is None:
+            self.is_longwave=True
+            print("neither is_longwave nor solar_source provided, setting is_longwave to True")
+          else:
+            self.is_longwave=False
+        if ymean is not None:
+          self.ny = ymean.shape[0]
+          # self.ng = self.ny
+          if self.is_longwave:
+              self.ng = self.ny//2
+          else:
+              self.ng = self.ny
+              
+        #   print("init ymean", ymean[0:self.ng])
+          ymean = torch.from_numpy(ymean[0:self.ng])
+          ystd  = torch.from_numpy(ystd[0:self.ng])
+          self.register_buffer('ymean', ymean)
+          self.register_buffer('ystd',  ystd)
+        #   print("mean", self.ymean[:5].double(), "std", self.ystd[:5].double())
+        #   print("self.ymean", self.ymean[0]*1000)
+          print("Loaded existing y normalisation coefficients")
+          self.do_norm = True
+        else:
+          if self.is_longwave:
+            self.ny = 2*ng 
+          else:
+            self.ny = ng 
+          self.ng = ng
+          self.do_norm = do_norm
+          if self.do_norm:
+            self.ymean = 0 # # nn.Parameter(torch.zeros(self.ng)) 
+            self.ystd = 1# 0.00060 # nn.Parameter(torch.zeros(1)) 
+            print("Using learnable y normalisation coefficients (may not work)")
+        print("Is_longwave", self.is_longwave, "Ng:", self.ng, "Ny:", self.ny, "num_layers", num_layers)
+        self.num_layers=num_layers
+        if self.num_layers not in [2,3,4,5]:
+            raise NotImplementedError("Number of hidden layers must be within [2,3,4,5]")
+        self.has_layer3 = self.num_layers > 2
+        self.has_layer4 = self.num_layers > 3
+        self.has_layer5 = self.num_layers > 4
+        if self.ng in [112,128]:
+          self.is_rrtmgp=True #
+          print("Model is RRTMGP-NN")
+          self.do_final_tau_sigmoid=False
+        else:
+          self.is_rrtmgp=False
+          print("Model is NOT RRTMGP-NN")
+        if band_bounds is not None:
+          print("mlp_gasopt_inlined_processing band bounds:", band_bounds)
+          print("mlp_gasopt_inlined_processing RRTMGP bounds:",rrtmgp_bounds_in )
+          self.band_bounds = band_bounds
+          if rrtmgp_bounds_in is not None:
+            self.rrtmgp_bounds = rrtmgp_bounds_in
+            self.wavenum_splits = wavenum_splits_in  
+          else:
+            # self.rrtmgp_bounds = RRTMGP_BOUNDS
+            # self.wavenum_splits = WAVENUM_SPLITS
+            raise ValueError(
+                            "rrtmgp_bounds_in must be provided")
+          self.num_bands = len(band_bounds) - 1 
+          print("Number of bands: {}".format(self.num_bands))
+          # self.register_buffer("band_bounds", band_bounds)
+
+          print("band bounds is {} and rrtmgp_bounds is {}, now deriving wavenumber bounds from these".format(band_bounds, self.rrtmgp_bounds))
+          
+          # self.wavenum_bounds: List[int] = wavenum_bounds
+          self.wavenum_bounds: List[int] = rrtmgp_bounds_to_wavenum_bounds(self.rrtmgp_bounds, self.is_longwave)
+          print(f"Derived wavenumber bounds: {self.wavenum_bounds}")
+
+          # Precompute NIR/visible split for surface flux computation
+          # E3SM NIR/visible boundary: 0.7 µm = 14286 cm-1
+          NIR_VIS_BOUNDARY: int = 14286
+          self.wavenum_nir_vis_boundary: int = NIR_VIS_BOUNDARY
+          self.i_gpt_nir_end: int = 0
+          self.i_gpt_vis_start: int = self.ng
+          self.vis_transition_fraction: float = 0.0
+
+          for b in range(self.num_bands):
+              wlo = self.wavenum_bounds[b]
+              whi = self.wavenum_bounds[b + 1]
+              if whi <= NIR_VIS_BOUNDARY:
+                  self.i_gpt_nir_end = band_bounds[b + 1]
+              elif wlo >= NIR_VIS_BOUNDARY:
+                  if self.i_gpt_vis_start == self.ng:  # first fully visible band
+                      self.i_gpt_vis_start = band_bounds[b]
+              else:
+                  # Transition band straddles the boundary
+                  self.i_gpt_nir_end = band_bounds[b]
+                  self.i_gpt_vis_start = band_bounds[b + 1]
+                  self.vis_transition_fraction = float(whi - NIR_VIS_BOUNDARY) / float(whi - wlo)
+
+          print(f"NIR g-points: 0:{self.i_gpt_nir_end}, "
+                f"transition: {self.i_gpt_nir_end}:{self.i_gpt_vis_start} "
+                f"(vis fraction={self.vis_transition_fraction:.3f}), "
+                f"visible: {self.i_gpt_vis_start}:{self.ng}")
+  
+          if self.monotonic_prior:
+              band_index, band_coord = make_band_coordinate_vectors(
+                  self.band_bounds,
+                  ng=self.ng,
+                  device=device,
+                  dtype=torch.float32,
+              )
+
+              self.register_buffer("band_index", band_index)
+              self.register_buffer("band_coord", band_coord.reshape(1, 1, self.ng))
+
+              # One learned steepness per band.
+              # raw parameter is unconstrained; softplus makes steepness positive.
+              self.band_log_slope = nn.Parameter(torch.zeros(self.num_bands))
+        else:
+          self.num_bands = 1
+          self.band_bounds = None 
+          if self.monotonic_prior: 
+             self.band_log_slope = nn.Parameter(torch.zeros(1))
+        print("do norm", do_norm)
+        if nn_w1 is not None:
+          self.nh = nn_w1.shape[1]
+        else:
+          self.nh = nh
+        xmin  = torch.from_numpy(xmin)
+        xmax  = torch.from_numpy(xmax)
+        xdiv = xmax - xmin
+        self.register_buffer('xmin', xmin)
+        self.register_buffer('xmax', xmax)
+        self.register_buffer('xdiv', xdiv)
+        self.nonlin =  nn.Softsign()
+        # self.nonlin =  nn.ReLU()
+        self.softmax = nn.Softmax(dim=-1)
+        self.mlp1 = nn.Linear(self.nx, self.nh)
+        self.mlp2 = nn.Linear(self.nh, self.nh)
+        if self.num_layers>2:
+          self.mlp22 = nn.Linear(self.nh, self.nh)
+        if self.num_layers>3:
+          self.mlp23 = nn.Linear(self.nh, self.nh)
+        if self.num_layers>4:
+          self.mlp24 = nn.Linear(self.nh, self.nh)
+        self.mlp3 = nn.Linear(self.nh, self.ny)
+        self.lock_weights=lock_weights
+        print("Number of g-points: {}, hidden neurons: {}, layers: {}, inputs: {}".format(self.ng, self.nh, self.num_layers, self.nx)) 
+        if solar_source is not None:
+          sw_solar_weights = torch.tensor(solar_source, device=device).unsqueeze(0)
+          self.register_buffer('sw_solar_weights', sw_solar_weights)
+        else:
+          self.sw_solar_weights = nn.Parameter(torch.zeros(1, self.ng)) 
+          self.softmax_dim1 = nn.Softmax(dim=1)
+          rrtmgp_sw_solar_weights = torch.tensor(rrtmgp_sw_solar_source, device=device).unsqueeze(0)
+          self.register_buffer('rrtmgp_sw_solar_weights', rrtmgp_sw_solar_weights)
+
+        if nn_w1 is not None: # this manual loading of parameters is only for rrtmgp
+          if not self.is_rrtmgp:
+            raise NotImplementedError("NN weights (from netCDF?) provided manually, only supported for RRTMGP-NN")
+          self.mlp1.weight = torch.nn.Parameter(torch.from_numpy(nn_w1.T))
+          self.mlp2.weight = torch.nn.Parameter(torch.from_numpy(nn_w2.T))
+          self.mlp1.bias = torch.nn.Parameter(torch.from_numpy(nn_b1.T))
+          self.mlp2.bias = torch.nn.Parameter(torch.from_numpy(nn_b2.T))
+          self.mlp3.weight = torch.nn.Parameter(torch.from_numpy(nn_w3.T))
+          self.mlp3.bias = torch.nn.Parameter(torch.from_numpy(nn_b3.T))
+
+        if self.lock_weights:
+            self.mlp1.weight.requires_grad = False; self.mlp1.bias.requires_grad = False
+            self.mlp2.weight.requires_grad = False; self.mlp2.bias.requires_grad = False
+            self.mlp3.weight.requires_grad = False; self.mlp3.bias.requires_grad = False
+            if self.num_layers>2:
+                self.mlp22.weight.requires_grad = False; self.mlp22.bias.requires_grad = False
+            if self.num_layers>3:
+                self.mlp23.weight.requires_grad = False; self.mlp23.bias.requires_grad = False
+            if self.num_layers>4:
+                self.mlp24.weight.requires_grad = False; self.mlp24.bias.requires_grad = False
+            if not is_longwave:
+                self.sw_solar_weights.requires_grad = False     
+            print("weights locked")
+
+        self.to(device)
+        if self.is_rrtmgp:
+            self.powfac = 8 
+        else:
+            if self.do_final_tau_sigmoid:
+                self.powfac = 8
+            else:
+                self.powfac = 8
+        # coeff=1e-17
+        if self.is_longwave:
+            if self.do_final_tau_sigmoid:
+                self.coeff=1e-21
+            else:
+                self.coeff=1e-18
+        else:
+            if self.do_final_tau_sigmoid:
+                self.coeff=1e-21
+            else:
+                self.coeff=1e-17
+
+        # RRTMGP Planck lookup information is needed for both the original
+        # 128-g-point RRTMGP(-NN) representation and reduced learned LW
+        # representations with more than one physical band.
+        self.needs_planck_table = self.is_longwave and (
+            self.is_rrtmgp
+            or self.num_bands > 1)
+
+        if self.needs_planck_table:
+            if rrtmgp_coeff_file_lw is None:
+                raise ValueError(
+                    "rrtmgp_coeff_file_lw must be provided for the native "
+                    "RRTMGP LW model or a reduced multi-band LW model"
+                )
+
+            with xr.open_dataset(rrtmgp_coeff_file_lw) as ds:
+                totplnk = np.asarray(ds["totplnk"].values, dtype=np.float32)
+                temp_ref = np.asarray(ds["temp_ref"].values, dtype=np.float32)
+                if self.is_rrtmgp:
+                    bnd_limits_gpt = np.asarray(
+                        ds["bnd_limits_gpt"].values, dtype=np.int64
+                    )
+
+            # totplnk shape: (nband=16, ntemp=196)
+            self.nbnd_lw = totplnk.shape[0]
+            ntemp_planck = totplnk.shape[1]
+            self.register_buffer("totplnk", torch.from_numpy(totplnk))
+
+            self.temp_ref_min_planck = float(temp_ref[0])
+            self.temp_ref_max_planck = float(temp_ref[-1])
+            self.totplnk_delta = (
+                (self.temp_ref_max_planck - self.temp_ref_min_planck)
+                / float(ntemp_planck - 1)
+            )
+
+            print(
+                f"LW Planck lookup: Tmin={self.temp_ref_min_planck}, "
+                f"Tmax={self.temp_ref_max_planck}, "
+                f"dT={self.totplnk_delta}, "
+                f"shape={totplnk.shape}"
+            )
+
+            if self.is_rrtmgp:
+                # bnd_limits_gpt is (16, 2), 1-based inclusive in the RRTMGP file.
+                # Build zero-based g-point -> native LW band mapping.
+                gpt_to_band = np.empty(self.ng, dtype=np.int64)
+                for ibnd, (gpt_start, gpt_end) in enumerate(bnd_limits_gpt):
+                    i0 = int(gpt_start) - 1
+                    i1 = int(gpt_end)
+                    gpt_to_band[i0:i1] = ibnd
+                self.register_buffer("gpt_to_band", torch.from_numpy(gpt_to_band))
+
+            else:
+                ref_bounds = self.rrtmgp_bounds
+                model_bounds = self.band_bounds
+
+                grouped_totplnk = []
+                for ib in range(len(ref_bounds) - 1):
+                    g0 = ref_bounds[ib]
+                    g1 = ref_bounds[ib + 1]
+                    i0 = RRTMGP_GPT_BOUNDS_LW.index(g0)
+                    i1 = RRTMGP_GPT_BOUNDS_LW.index(g1)
+                    grouped_totplnk.append(self.totplnk[i0:i1].sum(dim=0))
+
+                self.register_buffer(
+                    "totplnk_model_bands",
+                    torch.stack(grouped_totplnk, dim=0),
+                )
+
+                model_gpt_to_band = torch.empty(self.ng, dtype=torch.long)
+                for ib in range(len(model_bounds) - 1):
+                    model_gpt_to_band[model_bounds[ib]:model_bounds[ib + 1]] = ib
+                self.register_buffer("model_gpt_to_band", model_gpt_to_band)
+
+                print(
+                    "Reduced LW Planck bands:", ref_bounds,
+                    "learned g-point bounds:", model_bounds,
+                    "grouped totplnk shape:", tuple(self.totplnk_model_bands.shape),
+                )
+
+
+    def normalize_planck_fraction(self, raw):
+        if self.band_bounds is None:
+            return torch.softmax(raw, dim=-1)
+
+        pieces = []
+
+        for iband in range(len(self.band_bounds) - 1):
+            i0 = self.band_bounds[iband]
+            i1 = self.band_bounds[iband + 1]
+
+            pieces.append(
+                torch.softmax(raw[..., i0:i1], dim=-1)
+            )
+
+        return torch.cat(pieces, dim=-1)
+
+    def get_monotonic_shape_factor(self, device, dtype):
+        """
+        Returns shape factor of shape (1, 1, ng), increasing within each band.
+
+        Each band has its own learned exponential steepness.
+        The factor is normalized so the mean within each band is ~1, avoiding
+        a strong change in overall optical-depth scale.
+        """
+        # if self.band_bounds is None:
+        #     return 1.0
+
+        # Positive steepness per band
+        slope_per_band = torch.nn.functional.softplus(self.band_log_slope)
+
+        if self.band_bounds is None:
+            band_coord = torch.linspace(0.0, 1.0, self.ng, device=device, dtype=dtype)
+            # Exponential ramp within each band
+            # print("shape 1", band_coord.shape, "2", slope_per_band.shape)
+            shape = torch.exp(slope_per_band * band_coord)
+            return shape
+        else:
+            # Map each g-point to its band's slope
+            slope_g = slope_per_band[self.band_index].reshape(1, 1, self.ng)
+
+            # Exponential ramp within each band
+            shape = torch.exp(slope_g * self.band_coord)
+
+            # Normalize each band so mean factor in that band is 1.
+            pieces = []
+            for iband in range(self.num_bands):
+                i0 = self.band_bounds[iband]
+                i1 = self.band_bounds[iband + 1]
+
+                s = shape[..., i0:i1]
+                s = s / s.mean(dim=-1, keepdim=True)
+                pieces.append(s)
+
+        return torch.cat(pieces, dim=-1)
+
+    def get_solar_weights(self):
+        if self.is_rrtmgp:
+          return self.sw_solar_weights
+        else:
+          if self.num_bands==1:
+            solar_weights = torch.softmax(self.sw_solar_weights,dim=-1)
+          else:
+            # Compute target band fractions from RRTMGP solar source
+            # self.rrtmgp_sw_solar_source: (1, 112) or (112,)
+            rrtmgp_src = self.rrtmgp_sw_solar_weights.reshape(-1)  # (112,)
+            total = rrtmgp_src.sum()
+            p_b = torch.stack([
+                rrtmgp_src[self.rrtmgp_bounds[b]:self.rrtmgp_bounds[b+1]].sum() / total
+                for b in range(self.num_bands)
+            ])  # (nband,) — target fraction of total flux for each band
+
+            # For each band: softmax over the raw learned weights within that band,
+            # then scale so the band sums to its RRTMGP target fraction p_b
+            raw = self.sw_solar_weights.reshape(-1)  # (ng,)
+            band_weights = torch.cat([
+                torch.softmax(raw[self.band_bounds[b]:self.band_bounds[b+1]], dim=0) * p_b[b]
+                for b in range(self.num_bands)
+            ], dim=0)  # (ng,) — sums to 1.0 overall
+            # print("shape band weights", band_weights.shape)
+            return band_weights.unsqueeze(0)  # (1, ng) matching RRTMGP format
+        return solar_weights
+    
+    def _forward_mlp(self, x: torch.Tensor) -> torch.Tensor:
+            x = self.mlp1(x)
+            x = self.nonlin(x)
+            x = self.mlp2(x)
+            x = self.nonlin(x)
+            if self.has_layer3:
+                x = self.mlp22(x)
+                x = self.nonlin(x)
+            if self.has_layer4:
+                x = self.mlp23(x)
+                x = self.nonlin(x)
+            if self.has_layer5:
+                x = self.mlp24(x)
+                x = self.nonlin(x)
+            x = self.mlp3(x)
+            return x
+
+    def forward(self, x: torch.Tensor, col_dry: torch.Tensor):
+        if not torch.jit.is_scripting() and x.is_cuda and self.use_fp16:
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                x = self._forward_mlp(x)
+            x = x.float()
+        else:
+            x = self._forward_mlp(x)
+
+        if self.is_longwave:
+            tau, pfrac = x.chunk(2, -1)
+            if self.is_rrtmgp:
+                pfrac = torch.square(pfrac)
+            else:
+                pfrac = self.normalize_planck_fraction(pfrac)
+        else:
+            tau = x
+
+        if self.monotonic_prior:
+            tau = tau * self.get_monotonic_shape_factor(tau.device, tau.dtype)
+
+        if self.do_final_tau_sigmoid:
+            tau = F.sigmoid(tau)
+
+        if self.do_norm:
+            tau = self.ystd * tau + self.ymean
+
+        tau = col_dry * torch.pow(tau, self.powfac)
+
+        if not self.is_rrtmgp:
+            tau = tau * self.coeff
+
+        if self.is_longwave:
+            return tau, pfrac
+        return tau
+        
+        
+
 # -------------------------------------------- LONGWAVE FUNCTIONS --------------------------------------------
 
 def interpolate_tlev_batchfirst(tlay, play, plev):
@@ -56,77 +508,72 @@ def outgoing_lw(temp):
     olr_exact = 5.670374419e-8 * torch.pow(temp,4)
     return olr_exact
 
-# @torch.compile(dynamic=False)
-# def reftrans_lw(planck_top, planck_bot, od, lw_diffusivity=1.66):
-#     """
-#     Calculate longwave transmittance and source terms using Padé approximant method.
-    
-#     This function implements the alternative source computation using a Padé approximant
-#     for the linear-in-tau solution, following Clough et al. (1992), doi:10.1029/92JD01419, Eq 15.
-#     This method requires no conditional statements but introduces some approximation error.
-    
-#     Args:
-#         planck_top (torch.Tensor): Planck function at layer top
-#         planck_bot (torch.Tensor): Planck function at layer bottom
-#         od (torch.Tensor): Optical depth
-#         lw_diffusivity (float): Longwave diffusivity factor (default 1.66)
-    
-#     Returns:
-#         tuple: (transmittance, source_up, source_dn)
-#             - source_up (torch.Tensor): Upward emission at layer top 
-#             - source_dn (torch.Tensor): Downward emission at layer bottom 
-#             - transmittance (torch.Tensor): Diffuse transmittance
-#     """
-#     lw_diffusivity=1.66
-#     od = lw_diffusivity * od
-#     trans_lw = torch.exp(-od)
-#     # Calculate coefficient for Padé approximant (vectorized)
-#     coeff = 0.2 * od
-#     # Calculate mean Planck function (vectorized)
-#     planck_fl = 0.5 * (planck_top + planck_bot)
-#     # Calculate source terms using Padé approximant (vectorized)
-#     # one_minus_trans = 1.0 - trans_lw
-#     # one_plus_coeff = 1.0 + coeff
-#     source_dn = (1.0 - trans_lw) * (planck_fl + coeff * planck_bot) / (1.0 + coeff)
-#     source_up = (1.0 - trans_lw) * (planck_fl + coeff * planck_top) / (1.0 + coeff)
-#     return source_up, source_dn, trans_lw
-
-
 @torch.compile(dynamic=False)
-def reftrans_lw( #reftrans_lw_pade33(
+def reftrans_lw(
     planck_top: torch.Tensor,
     planck_bot: torch.Tensor,
     od: torch.Tensor,
     lw_diffusivity: float = 1.66,
+    planck_fl: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
-    Minimax-constrained [3/3] Padé linear-in-tau longwave source & transmittance.
-    Exact O(tau^3) behavior at tau -> 0 and exact 1/2 limit at tau -> inf.
-    ~55x-80x lower error than Clough et al. (1992) (< 0.07 W/m^2 flux divergence error).
+    Branch-free Minimax [3/3] Padé approximation to RTE-RRTMGP lw_source_noscat
+    (Clough et al. 1992, Eq. 13), supporting independent layer-center planck_fl.
     """
     tau = lw_diffusivity * od
     trans_lw = torch.exp(-tau)
     one_minus_trans = 1.0 - trans_lw
 
-    planck_fl = 0.5 * (planck_top + planck_bot)
-    delta_planck = planck_bot - planck_top
+    if planck_fl is None:
+        planck_fl = 0.5 * (planck_top + planck_bot)
 
     # g(tau) = (a1*tau + a2*tau^2 + a3*tau^3) / (1 + b1*tau + b2*tau^2 + 2*a3*tau^3)
     num = tau * (
         0.08333333333333333
         + tau * (0.015844278333333333 + 0.002070497777777778 * tau)
     )
-    den = 1.0 + tau * (
-        0.19013134 + tau * (0.04151264 + 0.004140995555555556 * tau)
-    )
-    g = num / den
+    g = num / (1.0 + tau * (0.19013134 + tau * (0.04151264 + 0.004140995555555556 * tau)))
 
-    mean_src = one_minus_trans * planck_fl
-    diff_src = one_minus_trans * delta_planck * g
-    source_up = mean_src - diff_src
-    source_dn = mean_src + diff_src
+    two_g = 2.0 * g
+    source_up = one_minus_trans * (planck_fl - two_g * (planck_fl - planck_top))
+    source_dn = one_minus_trans * (planck_fl - two_g * (planck_fl - planck_bot))
     return source_up, source_dn, trans_lw
 
+# def reftrans_lw(
+#     planck_top: torch.Tensor,                    # lev_source(:, ilay)    (top of layer)
+#     planck_bot: torch.Tensor,                    # lev_source(:, ilay+1)  (bottom of layer)
+#     od: torch.Tensor,                            # absorption optical depth (before diffusivity)
+#     lw_diffusivity: float = 1.66,                # secant D
+#     planck_fl: Optional[torch.Tensor] = None,    # planck_lay; default = mean of level sources
+# ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+#     """
+#     PyTorch port of RTE-RRTMGP lw_source_noscat (Clough et al. 1992, Eq. 13).
+#     Returns (source_up, source_dn, transmittance).
+#     """
+#     if planck_fl is None:
+#         planck_fl = 0.5 * (planck_top + planck_bot)
+
+#     tau = lw_diffusivity * od                    # tau_loc = tau * D
+#     trans = torch.exp(-tau)
+#     one_minus_trans = 1.0 - trans
+
+#     # tau_thresh = sqrt(epsilon(tau)) in the working precision
+#     tau_thresh = torch.finfo(tau.dtype).eps ** 0.5
+#     is_thick = tau > tau_thresh
+
+#     # Safe denominator so the unselected branch gives no inf/NaN, including in the gradients
+#     tau_safe = torch.where(is_thick, tau, torch.ones_like(tau))
+#     fact = torch.where(
+#         is_thick,
+#         one_minus_trans / tau_safe - trans,
+#         tau * (0.5 - tau / 3.0),                 # 2nd-order series, as in Fortran
+#     )
+
+#     two_fact = 2.0 * fact
+#     source_dn = one_minus_trans * planck_bot + two_fact * (planck_fl - planck_bot)
+#     source_up = one_minus_trans * planck_top + two_fact * (planck_fl - planck_top)
+
+#     return source_up, source_dn, trans
 
 # @torch.compile(dynamic=False)
 # def reftrans_lw(
@@ -1071,7 +1518,7 @@ def adding_ica_sw_reduced_train(
             T * fluxdndiff
             + fluxdndir
             * (
-                T * albedodir_below * R
+                trans_dir_dir[jlev] * albedodir_below * R
                 + trans_dir_diff[jlev]
             )
         ) / (1.0 - R * alb_below)
@@ -1218,7 +1665,7 @@ def adding_ica_sw_reduced_inference(
             T * fluxdndiff
             + fluxdndir
             * (
-                T * albedodir_below * R
+                trans_dir_dir[jlev] * albedodir_below * R
                 + trans_dir_diff[jlev]
             )
         ) / (1.0 - R * alb_below)

@@ -571,7 +571,8 @@ def main(cfg: DictConfig):
       raise NotImplementedError("Non-autoregressive model not implemented")
 
     model = model.to(device)
-    
+    # model = torch.compile(model) # huge slowdown! better with kernel-level @torch.compiles
+
     infostr = summary(model)
     num_params = infostr.total_params
     if cfg.use_wandb:
@@ -823,7 +824,13 @@ def main(cfg: DictConfig):
           infostr = summary(model)
 
         else:
-          model.load_state_dict(checkpoint['model_state_dict'])
+          
+          # model.load_state_dict(checkpoint['model_state_dict'])
+          checkpoint = torch.load("saved_models/"+cfg.model_file_checkpoint,weights_only=True)
+          filtered_state_dict = filter_mismatched_keys(checkpoint['model_state_dict'], model)
+          model.load_state_dict(filtered_state_dict,strict=False)
+
+
         if not cfg.only_load_model:
             optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
             lr_scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
@@ -1107,18 +1114,20 @@ def main(cfg: DictConfig):
             plt.savefig('val_eval/' + MODEL_STR + 'val_bias.pdf')
             plt.close()
             if batch_size_val==384:
-                dt_diff = val_runner.epoch_bias_collev[:,:,0]
-                q_diff = val_runner.epoch_bias_collev[:,:,1]
-                clw_diff = val_runner.epoch_bias_collev[:,:,2]
-                cli_diff = val_runner.epoch_bias_collev[:,:,3]
-                v_diff = val_runner.epoch_bias_collev[:,:,5]
-
-                vars_stacked = [dt_diff, q_diff, v_diff, clw_diff, cli_diff]
-                                
+                bias = val_runner.epoch_bias_collev
+                #         diff  dT           dq             dv              dclw        dcli
+                vars_stacked = [bias[:,:,0], bias[:,:,1], bias[:,:,5], bias[:,:,2], bias[:,:,3]]
                 lat = grid_info.lat
                 grid_area =  grid_info.area
                 fig = plot_bias_diff(vars_stacked, grid_area, lat, level)
                 fig.savefig('val_eval/' + MODEL_STR + 'val_zonalmeanbias.png')
+
+                bias = val_runner.epoch_bias_collev_night
+                #         diff  dT           dq             dv              dclw        dcli
+                vars_stacked = [bias[:,:,0], bias[:,:,1], bias[:,:,5], bias[:,:,2], bias[:,:,3]]
+                fig = plot_bias_diff(vars_stacked, grid_area, lat, level)
+                fig.savefig('val_eval/' + MODEL_STR + 'val_zonalmeanbias_night.png')
+
             val_runner.metrics = {}
             plt.close()
 
