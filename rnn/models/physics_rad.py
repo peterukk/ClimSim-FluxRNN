@@ -8,7 +8,10 @@ import torch.nn as nn
 import torch.nn.parameter as Parameter
 import torch.nn.functional as F
 from torch import Tensor
-from typing import List, Tuple, Final, Optional
+from typing import List, Tuple, Final, Optional, Union
+import triton
+import triton.language as tl
+from torch.library import triton_op, wrap_triton
 
 # from settings import disable_compile
 
@@ -1739,3 +1742,698 @@ def adding_ica_sw_reduced(
             trans_dir_dir,
             surface_weights,
         )
+def _calc_ref_trans_sw_level(
+    mu0: Tensor,
+    inv_mu0: Tensor,
+    od: Tensor,
+    ssa: Tensor,
+    asymmetry: Tensor,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """
+    Single-level Meador & Weaver (1980) two-stream reflectance/transmittance.
+    All inputs have shape [ncol * ng].
+    """
+    eps = 1.0e-7
+
+    trans_dir_dir = torch.exp(-od * inv_mu0)
+
+    gamma1 = (8.0 - ssa * (5.0 + 3.0 * asymmetry)) * 0.25
+    gamma2 = 0.75 * ssa * (1.0 - asymmetry)
+    gamma3 = (2.0 - 3.0 * mu0 * asymmetry) * 0.25
+    gamma4 = 1.0 - gamma3
+
+    alpha1 = gamma1 * gamma4 + gamma2 * gamma3
+    alpha2 = gamma1 * gamma3 + gamma2 * gamma4
+
+    k = torch.sqrt(torch.clamp((gamma1 - gamma2) * (gamma1 + gamma2), min=1.0e-4))
+    exponential = torch.exp(-k * od)
+    exponential2 = exponential * exponential
+    k_2_exp = 2.0 * k * exponential
+
+    reftrans_factor = 1.0 / (k + gamma1 + (k - gamma1) * exponential2)
+    ref_diff = gamma2 * (1.0 - exponential2) * reftrans_factor
+    trans_diff = torch.minimum(k_2_exp * reftrans_factor, 1.0 - ref_diff).clamp_min(0.0)
+
+    k_mu0 = k * mu0
+    one_minus_kmu0_sqr = 1.0 - k_mu0 * k_mu0
+    k_gamma3 = k * gamma3
+    k_gamma4 = k * gamma4
+
+    safe_denom = torch.where(
+        one_minus_kmu0_sqr >= 0.0,
+        torch.clamp(one_minus_kmu0_sqr, min=eps),
+        torch.clamp(one_minus_kmu0_sqr, max=-eps),
+    )
+
+    reftrans_factor = ssa * reftrans_factor / safe_denom
+
+    ref_dir = reftrans_factor * (
+        (1.0 - k_mu0) * (alpha2 + k_gamma3)
+        - (1.0 + k_mu0) * (alpha2 - k_gamma3) * exponential2
+        - k_2_exp * (gamma3 - alpha2 * mu0) * trans_dir_dir
+    )
+
+    trans_dir_diff = reftrans_factor * (
+        k_2_exp * (gamma4 + alpha1 * mu0)
+        - trans_dir_dir * (
+            (1.0 + k_mu0) * (alpha1 + k_gamma4)
+            - (1.0 - k_mu0) * (alpha1 - k_gamma4) * exponential2
+        )
+    )
+
+    max_direct = 1.0 - trans_dir_dir
+    ref_dir = torch.minimum(ref_dir, max_direct).clamp_min(0.0)
+    trans_dir_diff = torch.minimum(trans_dir_diff, max_direct - ref_dir).clamp_min(0.0)
+
+    return ref_diff, trans_diff, ref_dir, trans_dir_diff, trans_dir_dir
+
+
+def _adding_ica_sw_fused_train_impl(
+    incoming_toa: Tensor,
+    albedo_surf_diffuse: Tensor,
+    albedo_surf_direct: Tensor,
+    mu0: Tensor,
+    od: Tensor,
+    ssa: Tensor,
+    asymmetry: Tensor,
+    surface_weights: Tensor,
+) -> Tuple[Tensor, Tensor, Tensor]:
+    nlev, nbatch = od.shape
+    ng = surface_weights.shape[1]
+    ncol = nbatch // ng
+
+    assert nbatch == ncol * ng, "Flattened spectral batch must be ncol * ng"
+
+    inv_mu0 = 1.0 / mu0
+
+    albedo = torch.jit.annotate(List[Tensor], [])
+    albedodir = torch.jit.annotate(List[Tensor], [])
+    t_eff_list = torch.jit.annotate(List[Tensor], [])
+    dir_to_diff_list = torch.jit.annotate(List[Tensor], [])
+    t_dir_dir_list = torch.jit.annotate(List[Tensor], [])
+
+    alb0 = albedo_surf_diffuse
+    adir0 = albedo_surf_direct
+
+    albedo.append(alb0)
+    albedodir.append(adir0)
+
+    for jlev in range(nlev - 1, -1, -1):
+        R, T, ref_dir, trans_dir_diff, trans_dir_dir = _calc_ref_trans_sw_level(
+            mu0, inv_mu0, od[jlev], ssa[jlev], asymmetry[jlev]
+        )
+
+        inv_denom = 1.0 / (1.0 - alb0 * R)
+        t_eff = T * inv_denom
+        dir_to_diff = (trans_dir_dir * adir0 * R + trans_dir_diff) * inv_denom
+
+        adir0 = ref_dir + (trans_dir_dir * adir0 + trans_dir_diff * alb0) * t_eff
+        alb0 = R + T * alb0 * t_eff
+
+        t_eff_list.append(t_eff)
+        dir_to_diff_list.append(dir_to_diff)
+        t_dir_dir_list.append(trans_dir_dir)
+        albedo.append(alb0)
+        albedodir.append(adir0)
+
+    albedo.reverse()
+    albedodir.reverse()
+    t_eff_list.reverse()
+    dir_to_diff_list.reverse()
+    t_dir_dir_list.reverse()
+
+    fluxdndir = incoming_toa
+    fluxdndiff = torch.zeros_like(incoming_toa)
+    flux_net_broadband = torch.jit.annotate(List[Tensor], [])
+
+    incoming_2d = incoming_toa.reshape(ncol, ng)
+    toa_albedodir_2d = albedodir[0].reshape(ncol, ng)
+    flux_net_broadband.append((incoming_2d * (1.0 - toa_albedodir_2d)).sum(dim=1))
+
+    for jlev in range(nlev):
+        fluxdndiff = t_eff_list[jlev] * fluxdndiff + dir_to_diff_list[jlev] * fluxdndir
+        fluxdndir = fluxdndir * t_dir_dir_list[jlev]
+
+        direct_2d = fluxdndir.reshape(ncol, ng)
+        diffuse_2d = fluxdndiff.reshape(ncol, ng)
+        alb_2d = albedo[jlev + 1].reshape(ncol, ng)
+        albedodir_2d = albedodir[jlev + 1].reshape(ncol, ng)
+
+        flux_net_broadband.append(
+            (direct_2d * (1.0 - albedodir_2d) + diffuse_2d * (1.0 - alb_2d)).sum(dim=1)
+        )
+
+    flux_net_broadband_tensor = torch.stack(flux_net_broadband, dim=0)
+
+    weights_t = surface_weights.transpose(0, 1)
+    surface_direct = fluxdndir.reshape(ncol, ng) @ weights_t
+    surface_diffuse = fluxdndiff.reshape(ncol, ng) @ weights_t
+
+    return flux_net_broadband_tensor, surface_direct, surface_diffuse
+
+
+def _adding_ica_sw_fused_inference_impl(
+    incoming_toa: Tensor,
+    albedo_surf_diffuse: Tensor,
+    albedo_surf_direct: Tensor,
+    mu0: Tensor,
+    od: Tensor,
+    ssa: Tensor,
+    asymmetry: Tensor,
+    surface_weights: Tensor,
+) -> Tuple[Tensor, Tensor, Tensor]:
+    nlev, nbatch = od.shape
+    ng = surface_weights.shape[1]
+    ncol = nbatch // ng
+
+    assert nbatch == ncol * ng, "Flattened spectral batch must be ncol * ng"
+
+    dtype = od.dtype
+    device = od.device
+    inv_mu0 = 1.0 / mu0
+
+    albedo = torch.empty((nlev + 1, nbatch), dtype=dtype, device=device)
+    albedodir = torch.empty((nlev + 1, nbatch), dtype=dtype, device=device)
+    t_eff_buf = torch.empty((nlev, nbatch), dtype=dtype, device=device)
+    dir_to_diff_buf = torch.empty((nlev, nbatch), dtype=dtype, device=device)
+    t_dir_dir_buf = torch.empty((nlev, nbatch), dtype=dtype, device=device)
+
+    albedo[0] = albedo_surf_diffuse
+    albedodir[0] = albedo_surf_direct
+
+    alb0 = albedo_surf_diffuse
+    adir0 = albedo_surf_direct
+
+    for k in range(nlev):
+        jlev = nlev - 1 - k
+
+        R, T, ref_dir, trans_dir_diff, trans_dir_dir = _calc_ref_trans_sw_level(
+            mu0, inv_mu0, od[jlev], ssa[jlev], asymmetry[jlev]
+        )
+
+        inv_denom = 1.0 / (1.0 - alb0 * R)
+        t_eff = T * inv_denom
+        dir_to_diff = (trans_dir_dir * adir0 * R + trans_dir_diff) * inv_denom
+
+        adir0 = ref_dir + (trans_dir_dir * adir0 + trans_dir_diff * alb0) * t_eff
+        alb0 = R + T * alb0 * t_eff
+
+        t_eff_buf[jlev] = t_eff
+        dir_to_diff_buf[jlev] = dir_to_diff
+        t_dir_dir_buf[jlev] = trans_dir_dir
+        albedo[k + 1] = alb0
+        albedodir[k + 1] = adir0
+
+    flux_net_broadband = torch.empty((nlev + 1, ncol), dtype=dtype, device=device)
+
+    fluxdndir = incoming_toa
+    fluxdndiff = torch.zeros_like(incoming_toa)
+
+    incoming_2d = incoming_toa.reshape(ncol, ng)
+    toa_albedodir_2d = albedodir[nlev].reshape(ncol, ng)
+    flux_net_broadband[0] = (incoming_2d * (1.0 - toa_albedodir_2d)).sum(dim=1)
+
+    for jlev in range(nlev):
+        fluxdndiff = t_eff_buf[jlev] * fluxdndiff + dir_to_diff_buf[jlev] * fluxdndir
+        fluxdndir = fluxdndir * t_dir_dir_buf[jlev]
+
+        below = nlev - (jlev + 1)
+        direct_2d = fluxdndir.reshape(ncol, ng)
+        diffuse_2d = fluxdndiff.reshape(ncol, ng)
+        alb_2d = albedo[below].reshape(ncol, ng)
+        albedodir_2d = albedodir[below].reshape(ncol, ng)
+
+        flux_net_broadband[jlev + 1] = (
+            direct_2d * (1.0 - albedodir_2d) + diffuse_2d * (1.0 - alb_2d)
+        ).sum(dim=1)
+
+    weights_t = surface_weights.transpose(0, 1)
+    surface_direct = fluxdndir.reshape(ncol, ng) @ weights_t
+    surface_diffuse = fluxdndiff.reshape(ncol, ng) @ weights_t
+
+    return flux_net_broadband, surface_direct, surface_diffuse
+
+
+# Compiled versions for eager / PyTorch 2.x execution (ignored during torch.jit.script)
+adding_ica_sw_fused_train = torch.compile(_adding_ica_sw_fused_train_impl, dynamic=False)
+adding_ica_sw_fused_inference = torch.compile(_adding_ica_sw_fused_inference_impl, dynamic=False)
+
+
+def adding_ica_sw_fused(
+    incoming_toa: Tensor,
+    albedo_surf_diffuse: Tensor,
+    albedo_surf_direct: Tensor,
+    mu0: Tensor,
+    od: Tensor,
+    ssa: Tensor,
+    asymmetry: Tensor,
+    surface_weights: Tensor,
+) -> Tuple[Tensor, Tensor, Tensor]:
+    if torch.jit.is_scripting():
+        if torch.is_grad_enabled():
+            return _adding_ica_sw_fused_train_impl(
+                incoming_toa,
+                albedo_surf_diffuse,
+                albedo_surf_direct,
+                mu0,
+                od,
+                ssa,
+                asymmetry,
+                surface_weights,
+            )
+        else:
+            return _adding_ica_sw_fused_inference_impl(
+                incoming_toa,
+                albedo_surf_diffuse,
+                albedo_surf_direct,
+                mu0,
+                od,
+                ssa,
+                asymmetry,
+                surface_weights,
+            )
+
+    if torch.is_grad_enabled():
+        return adding_ica_sw_fused_train(
+            incoming_toa,
+            albedo_surf_diffuse,
+            albedo_surf_direct,
+            mu0,
+            od,
+            ssa,
+            asymmetry,
+            surface_weights,
+        )
+    else:
+        return adding_ica_sw_fused_inference(
+            incoming_toa,
+            albedo_surf_diffuse,
+            albedo_surf_direct,
+            mu0,
+            od,
+            ssa,
+            asymmetry,
+            surface_weights,
+        )
+
+# @torch.compile(dynamic=False)
+# def lw_solver_noscat_fused(
+#     planck_top: Tensor,
+#     planck_bot: Tensor,
+#     planck_lay: Tensor,
+#     od: Tensor,
+#     source_sfc: Tensor,
+#     emissivity_surf: Tensor,
+#     lw_diffusivity: Tensor,
+#     ng: int,
+# ) -> Tuple[Tensor, Tensor]:
+#     nlev, nbatch = od.shape
+#     ncol = nbatch // ng
+
+#     torch._assert(
+#         nbatch == ncol * ng,
+#         "Flattened spectral batch must be ncol * ng",
+#     )
+
+#     trans_list = torch.jit.annotate(List[Tensor], [])
+#     src_up_list = torch.jit.annotate(List[Tensor], [])
+#     flux_dn_bb = torch.jit.annotate(List[Tensor], [])
+
+#     # TOA downwelling flux is zero
+#     flux_dn0 = torch.zeros_like(emissivity_surf)
+#     flux_dn_bb.append(torch.zeros(ncol, dtype=od.dtype, device=od.device))
+
+#     # Downward sweep: compute level optical props + downward flux + broadband sum
+#     for jlev in range(nlev):
+#         src_up, src_dn, trans = _reftrans_lw_level(
+#             planck_top[jlev],
+#             planck_bot[jlev],
+#             planck_lay[jlev],
+#             od[jlev],
+#             lw_diffusivity,
+#         )
+#         flux_dn0 = trans * flux_dn0 + src_dn
+#         trans_list.append(trans)
+#         src_up_list.append(src_up)
+#         flux_dn_bb.append(flux_dn0.reshape(ncol, ng).sum(dim=1))
+
+#     # Surface boundary condition
+#     flux_up0 = emissivity_surf * source_sfc + (1.0 - emissivity_surf) * flux_dn0
+#     flux_up_bb = torch.jit.annotate(List[Tensor], [])
+#     flux_up_bb.append(flux_up0.reshape(ncol, ng).sum(dim=1))
+
+#     # Upward sweep: upward flux + broadband sum
+#     for jlev in range(nlev - 1, -1, -1):
+#         flux_up0 = trans_list[jlev] * flux_up0 + src_up_list[jlev]
+#         flux_up_bb.append(flux_up0.reshape(ncol, ng).sum(dim=1))
+
+#     flux_up_bb.reverse()
+
+#     return (
+#         torch.stack(flux_dn_bb, dim=0),
+#         torch.stack(flux_up_bb, dim=0),
+#     )
+
+# ---------------------------------------------------------------------------
+# Device helpers: Minimax [3/3] Padé g(tau) and derivative g'(tau)
+# ---------------------------------------------------------------------------
+@triton.jit
+def _pade_g(tau):
+    num = tau * (
+        0.08333333333333333
+        + tau * (0.015844278333333333 + 0.002070497777777778 * tau)
+    )
+    den = 1.0 + tau * (
+        0.19013134 + tau * (0.04151264 + 0.004140995555555556 * tau)
+    )
+    return num / den
+
+
+@triton.jit
+def _pade_g_and_deriv(tau):
+    a1: tl.constexpr = 0.08333333333333333
+    a2: tl.constexpr = 0.015844278333333333
+    a3: tl.constexpr = 0.002070497777777778
+    b1: tl.constexpr = 0.19013134
+    b2: tl.constexpr = 0.04151264
+    b3: tl.constexpr = 0.004140995555555556
+
+    num = tau * (a1 + tau * (a2 + a3 * tau))
+    den = 1.0 + tau * (b1 + tau * (b2 + b3 * tau))
+    g = num / den
+
+    dnum = a1 + tau * ((2.0 * a2) + (3.0 * a3) * tau)
+    dden = b1 + tau * ((2.0 * b2) + (3.0 * b3) * tau)
+    dg = (dnum - g * dden) / den
+    return g, dg
+
+
+# ---------------------------------------------------------------------------
+# Forward Kernel: Fused Padé reftrans_lw + No-Scattering Down/Up Sweeps
+# ---------------------------------------------------------------------------
+@triton.jit
+def _lw_noscat_pade_fwd_kernel(
+    ptop_ptr, pbot_ptr, pfl_ptr, od_ptr,
+    sfc_ptr, emis_ptr, D_ptr,
+    flux_dn_ptr, flux_up_ptr,
+    nlev, N,
+    BLOCK_N: tl.constexpr,
+    IS_FP64: tl.constexpr,
+):
+    acc_dtype = tl.float64 if IS_FP64 else tl.float32
+    pid = tl.program_id(0)
+    offs_n = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = offs_n < N
+    offs_n64 = offs_n.to(tl.int64)
+    stride64 = tl.full((), N, tl.int64)
+
+    D = tl.load(D_ptr).to(acc_dtype)
+
+    # TOA boundary: flux_dn[0] = 0
+    F_dn = tl.zeros((BLOCK_N,), dtype=acc_dtype)
+    tl.store(flux_dn_ptr + offs_n64, F_dn, mask=mask)
+
+    # Sweep 1: Downward (TOA -> surface)
+    for j in range(nlev):
+        row_j = j * stride64 + offs_n64
+        row_next = (j + 1) * stride64 + offs_n64
+
+        od = tl.load(od_ptr + row_j, mask=mask, other=0.0).to(acc_dtype)
+        B_bot = tl.load(pbot_ptr + row_j, mask=mask, other=0.0).to(acc_dtype)
+        B_fl = tl.load(pfl_ptr + row_j, mask=mask, other=0.0).to(acc_dtype)
+
+        tau = D * od
+        T = tl.exp(-tau)
+        g = _pade_g(tau)
+        S_dn = (1.0 - T) * (B_fl - (2.0 * g) * (B_fl - B_bot))
+
+        F_dn = T * F_dn + S_dn
+        tl.store(flux_dn_ptr + row_next, F_dn, mask=mask)
+
+    # Surface boundary: flux_up[nlev] = emis * source_sfc + (1 - emis) * flux_dn[nlev]
+    emis = tl.load(emis_ptr + offs_n64, mask=mask, other=0.0).to(acc_dtype)
+    src_sfc = tl.load(sfc_ptr + offs_n64, mask=mask, other=0.0).to(acc_dtype)
+    F_up = emis * src_sfc + (1.0 - emis) * F_dn
+    tl.store(flux_up_ptr + nlev * stride64 + offs_n64, F_up, mask=mask)
+
+    # Sweep 2: Upward (surface -> TOA), recomputing T and S_up in registers
+    for step in range(nlev):
+        j = nlev - 1 - step
+        row_j = j * stride64 + offs_n64
+
+        od = tl.load(od_ptr + row_j, mask=mask, other=0.0).to(acc_dtype)
+        B_top = tl.load(ptop_ptr + row_j, mask=mask, other=0.0).to(acc_dtype)
+        B_fl = tl.load(pfl_ptr + row_j, mask=mask, other=0.0).to(acc_dtype)
+
+        tau = D * od
+        T = tl.exp(-tau)
+        g = _pade_g(tau)
+        S_up = (1.0 - T) * (B_fl - (2.0 * g) * (B_fl - B_top))
+
+        F_up = T * F_up + S_up
+        tl.store(flux_up_ptr + row_j, F_up, mask=mask)
+
+
+# ---------------------------------------------------------------------------
+# Backward Kernel: Exact Analytic Adjoint (1 scratch buffer, 1 launch)
+# ---------------------------------------------------------------------------
+@triton.jit
+def _lw_noscat_pade_bwd_kernel(
+    ptop_ptr, pbot_ptr, pfl_ptr, od_ptr,
+    sfc_ptr, emis_ptr, D_ptr,
+    flux_dn_ptr, flux_up_ptr,
+    grad_flux_dn_ptr, grad_flux_up_ptr,
+    lam_up_buf_ptr,
+    grad_ptop_ptr, grad_pbot_ptr, grad_pfl_ptr, grad_od_ptr,
+    grad_sfc_ptr, grad_emis_ptr,
+    nlev, N,
+    BLOCK_N: tl.constexpr,
+    IS_FP64: tl.constexpr,
+):
+    acc_dtype = tl.float64 if IS_FP64 else tl.float32
+    pid = tl.program_id(0)
+    offs_n = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = offs_n < N
+    offs_n64 = offs_n.to(tl.int64)
+    stride64 = tl.full((), N, tl.int64)
+
+    D = tl.load(D_ptr).to(acc_dtype)
+
+    # Pass 1: Adjoint of upward sweep (TOA -> surface), only needs T = exp(-D * od)
+    lam_up = tl.load(grad_flux_up_ptr + offs_n64, mask=mask, other=0.0).to(acc_dtype)
+    for j in range(nlev):
+        row_j = j * stride64 + offs_n64
+        row_next = (j + 1) * stride64 + offs_n64
+
+        tl.store(lam_up_buf_ptr + row_j, lam_up, mask=mask)
+        od = tl.load(od_ptr + row_j, mask=mask, other=0.0).to(acc_dtype)
+        T = tl.exp(-D * od)
+        gFup_next = tl.load(grad_flux_up_ptr + row_next, mask=mask, other=0.0).to(acc_dtype)
+        lam_up = gFup_next + T * lam_up
+
+    # Adjoint of surface boundary condition
+    row_L = nlev * stride64 + offs_n64
+    emis = tl.load(emis_ptr + offs_n64, mask=mask, other=0.0).to(acc_dtype)
+    src_sfc = tl.load(sfc_ptr + offs_n64, mask=mask, other=0.0).to(acc_dtype)
+    F_dn_L = tl.load(flux_dn_ptr + row_L, mask=mask, other=0.0).to(acc_dtype)
+
+    tl.store(grad_sfc_ptr + offs_n64, lam_up * emis, mask=mask)
+    tl.store(grad_emis_ptr + offs_n64, lam_up * (src_sfc - F_dn_L), mask=mask)
+
+    gFdn_L = tl.load(grad_flux_dn_ptr + row_L, mask=mask, other=0.0).to(acc_dtype)
+    lam_dn = gFdn_L + (1.0 - emis) * lam_up
+
+    # Pass 2: Adjoint of downward sweep + fused Padé reftrans backward (surface -> TOA)
+    for step in range(nlev):
+        j = nlev - 1 - step
+        row_j = j * stride64 + offs_n64
+        row_next = (j + 1) * stride64 + offs_n64
+
+        od = tl.load(od_ptr + row_j, mask=mask, other=0.0).to(acc_dtype)
+        B_top = tl.load(ptop_ptr + row_j, mask=mask, other=0.0).to(acc_dtype)
+        B_bot = tl.load(pbot_ptr + row_j, mask=mask, other=0.0).to(acc_dtype)
+        B_fl = tl.load(pfl_ptr + row_j, mask=mask, other=0.0).to(acc_dtype)
+        F_dn_j = tl.load(flux_dn_ptr + row_j, mask=mask, other=0.0).to(acc_dtype)
+        F_up_next = tl.load(flux_up_ptr + row_next, mask=mask, other=0.0).to(acc_dtype)
+        lam_up_j = tl.load(lam_up_buf_ptr + row_j, mask=mask, other=0.0).to(acc_dtype)
+
+        tau = D * od
+        T = tl.exp(-tau)
+        one_minus_T = 1.0 - T
+        g, dg = _pade_g_and_deriv(tau)
+        two_g = 2.0 * g
+
+        diff_top = B_fl - B_top
+        diff_bot = B_fl - B_bot
+        m_up = B_fl - two_g * diff_top
+        m_dn = B_fl - two_g * diff_bot
+
+        gT_rec = lam_up_j * F_up_next + lam_dn * F_dn_j
+        gu = lam_up_j * m_up + lam_dn * m_dn
+        gm_up = lam_up_j * one_minus_T
+        gm_dn = lam_dn * one_minus_T
+
+        g_Btop = two_g * gm_up
+        g_Bbot = two_g * gm_dn
+        g_Bfl = (1.0 - two_g) * (gm_up + gm_dn)
+        g_g = -2.0 * (gm_up * diff_top + gm_dn * diff_bot)
+        g_tau = (gu - gT_rec) * T + g_g * dg
+        g_od = D * g_tau
+
+        tl.store(grad_ptop_ptr + row_j, g_Btop, mask=mask)
+        tl.store(grad_pbot_ptr + row_j, g_Bbot, mask=mask)
+        tl.store(grad_pfl_ptr + row_j, g_Bfl, mask=mask)
+        tl.store(grad_od_ptr + row_j, g_od, mask=mask)
+
+        gFdn_j = tl.load(grad_flux_dn_ptr + row_j, mask=mask, other=0.0).to(acc_dtype)
+        lam_dn = gFdn_j + T * lam_dn
+
+
+# ---------------------------------------------------------------------------
+# PyTorch torch.library.triton_op + Autograd (torch.compile compatible)
+# ---------------------------------------------------------------------------
+@triton_op("rad::lw_noscat_pade_fwd", mutates_args={})
+def _lw_noscat_pade_fwd_op(
+    planck_top: torch.Tensor,
+    planck_bot: torch.Tensor,
+    planck_fl: torch.Tensor,
+    od: torch.Tensor,
+    source_sfc: torch.Tensor,
+    emissivity_surf: torch.Tensor,
+    lw_diffusivity: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    nlev, N = od.shape
+    out_dtype = torch.result_type(planck_top, od)
+    flux_dn = torch.empty((nlev + 1, N), device=od.device, dtype=out_dtype)
+    flux_up = torch.empty((nlev + 1, N), device=od.device, dtype=out_dtype)
+
+    BLOCK_N = 128
+    grid = (triton.cdiv(N, BLOCK_N),)
+    wrap_triton(_lw_noscat_pade_fwd_kernel)[grid](
+        planck_top, planck_bot, planck_fl, od,
+        source_sfc, emissivity_surf, lw_diffusivity,
+        flux_dn, flux_up,
+        nlev, N,
+        BLOCK_N=BLOCK_N,
+        IS_FP64=(out_dtype == torch.float64),
+    )
+    return flux_dn, flux_up
+
+
+@triton_op("rad::lw_noscat_pade_bwd", mutates_args={})
+def _lw_noscat_pade_bwd_op(
+    planck_top: torch.Tensor,
+    planck_bot: torch.Tensor,
+    planck_fl: torch.Tensor,
+    od: torch.Tensor,
+    source_sfc: torch.Tensor,
+    emissivity_surf: torch.Tensor,
+    lw_diffusivity: torch.Tensor,
+    flux_dn: torch.Tensor,
+    flux_up: torch.Tensor,
+    grad_flux_dn: torch.Tensor,
+    grad_flux_up: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    nlev, N = od.shape
+    is_fp64 = flux_dn.dtype == torch.float64
+    acc_dtype = torch.float64 if is_fp64 else torch.float32
+    lam_up_buf = torch.empty((nlev, N), device=od.device, dtype=acc_dtype)
+
+    grad_ptop = torch.empty_like(planck_top)
+    grad_pbot = torch.empty_like(planck_bot)
+    grad_pfl = torch.empty_like(planck_fl)
+    grad_od = torch.empty_like(od)
+    grad_sfc = torch.empty_like(source_sfc)
+    grad_emis = torch.empty_like(emissivity_surf)
+
+    BLOCK_N = 128
+    grid = (triton.cdiv(N, BLOCK_N),)
+    wrap_triton(_lw_noscat_pade_bwd_kernel)[grid](
+        planck_top, planck_bot, planck_fl, od,
+        source_sfc, emissivity_surf, lw_diffusivity,
+        flux_dn, flux_up,
+        grad_flux_dn, grad_flux_up,
+        lam_up_buf,
+        grad_ptop, grad_pbot, grad_pfl, grad_od,
+        grad_sfc, grad_emis,
+        nlev, N,
+        BLOCK_N=BLOCK_N,
+        IS_FP64=is_fp64,
+    )
+    return grad_ptop, grad_pbot, grad_pfl, grad_od, grad_sfc, grad_emis
+
+
+def _setup_context(ctx, inputs, output):
+    planck_top, planck_bot, planck_fl, od, source_sfc, emissivity_surf, lw_diffusivity = inputs
+    flux_dn, flux_up = output
+    ctx.save_for_backward(
+        planck_top, planck_bot, planck_fl, od,
+        source_sfc, emissivity_surf, lw_diffusivity,
+        flux_dn, flux_up,
+    )
+
+
+def _backward(ctx, grad_flux_dn, grad_flux_up):
+    (
+        planck_top, planck_bot, planck_fl, od,
+        source_sfc, emissivity_surf, lw_diffusivity,
+        flux_dn, flux_up,
+    ) = ctx.saved_tensors
+    g_dn = torch.zeros_like(flux_dn) if grad_flux_dn is None else grad_flux_dn.contiguous()
+    g_up = torch.zeros_like(flux_up) if grad_flux_up is None else grad_flux_up.contiguous()
+    g_ptop, g_pbot, g_pfl, g_od, g_sfc, g_emis = _lw_noscat_pade_bwd_op(
+        planck_top, planck_bot, planck_fl, od,
+        source_sfc, emissivity_surf, lw_diffusivity,
+        flux_dn, flux_up, g_dn, g_up,
+    )
+    return g_ptop, g_pbot, g_pfl, g_od, g_sfc, g_emis, None
+
+
+_lw_noscat_pade_fwd_op.register_autograd(_backward, setup_context=_setup_context)
+
+
+def lw_noscat_pade_triton(
+    planck_top: torch.Tensor,
+    planck_bot: torch.Tensor,
+    od: torch.Tensor,
+    source_sfc: torch.Tensor,
+    emissivity_surf: torch.Tensor,
+    lw_diffusivity: Union[float, torch.Tensor] = 1.66,
+    planck_fl: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    nlev-first fused [3/3] Padé reftrans_lw + no-scattering LW solver (training-ready).
+
+    Inputs:
+      planck_top, planck_bot, od, (optional) planck_fl: [nlev, ...]
+      source_sfc, emissivity_surf: [...]
+      lw_diffusivity: scalar float or 0-d Tensor (e.g., self.gauss_ds[i])
+    Returns:
+      flux_dn, flux_up: [nlev + 1, ...]
+    """
+    if planck_fl is None:
+        planck_fl = 0.5 * (planck_top + planck_bot)
+
+    nlev = od.shape[0]
+    trailing_shape = od.shape[1:]
+    N = od[0].numel()
+    acc_dtype = torch.float64 if torch.result_type(planck_top, od) == torch.float64 else torch.float32
+
+    if isinstance(lw_diffusivity, torch.Tensor):
+        D_tensor = lw_diffusivity.to(device=od.device, dtype=acc_dtype)
+    else:
+        D_tensor = torch.tensor(lw_diffusivity, device=od.device, dtype=acc_dtype)
+
+    flux_dn, flux_up = _lw_noscat_pade_fwd_op(
+        planck_top.reshape(nlev, N).contiguous(),
+        planck_bot.reshape(nlev, N).contiguous(),
+        planck_fl.reshape(nlev, N).contiguous(),
+        od.reshape(nlev, N).contiguous(),
+        source_sfc.reshape(N).contiguous(),
+        emissivity_surf.reshape(N).contiguous(),
+        D_tensor,
+    )
+    return (
+        flux_dn.reshape(nlev + 1, *trailing_shape),
+        flux_up.reshape(nlev + 1, *trailing_shape),
+    )

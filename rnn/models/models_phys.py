@@ -11,8 +11,8 @@ from typing import List, Tuple, Final, Optional
 from torch import Tensor
 from .models import Base_RNN_autoreg
 from .models_torch_kernels import MyStochasticLSTMLayer4, MyStochasticGRULayer5
-from .physics_rad import outgoing_lw, reftrans_lw, lw_solver_noscat_batchlast, calc_overlap_matrices
-from .physics_rad import calc_ref_trans_sw, adding_ica_sw_batchlast_opt, adding_ica_sw, adding_tc_sw_batchlast_opt, adding_ica_sw_reduced
+from .physics_rad import outgoing_lw, reftrans_lw, lw_solver_noscat_batchlast, lw_noscat_pade_triton, calc_overlap_matrices
+from .physics_rad import calc_ref_trans_sw, adding_ica_sw_batchlast_opt, adding_tc_sw_batchlast_opt, adding_ica_sw_reduced, adding_ica_sw_fused
 from .physics_rad import stratified_sample, interpolate_tlev_batchfirst, interpolate_tlev_batchlast
 from .physics_rad_e3sm import reitab, reltab# , slingo_liq_cloud_optics_sw, ec_ice_optics_sw, e3sm_cloud_optics_sw
 from metrics import specific_to_relative_humidity_torch_cc
@@ -86,6 +86,8 @@ class physical_RNN_autoreg(Base_RNN_autoreg):
     experimental_rad: Final[bool] # Use the TripleClouds method (Shonk&Hogan 2010) for sub-grid clouds in radiation - experimental and perhaps buggy!
     use_mcica: Final[bool] # Alternative should be McICA...but here both can be turned off, which weirdly conflates the spectral and sub-grid region dimensions
     include_qv_variability: Final[bool] # Account for sub-grid variability of water vapor for SW by doing two passes with the SW gas optics
+    include_qv_variability_det: Final[bool] 
+    include_qv_variability_det_lw: Final[bool]
     update_states_for_rad: Final[bool] # 
     use_e3sm_cloud_optics: Final[bool] 
     map_e3sm_cloud_optics: Final[bool]
@@ -99,7 +101,7 @@ class physical_RNN_autoreg(Base_RNN_autoreg):
     use_fused_mlp: Final[bool]
     lw_num_angles_is_one: Final[bool] 
     printdebug: Final[bool]
-
+    using_three_regions: Final[bool]
     def __init__(self, 
                 cfg: DictConfig, 
                 coeffs: dict, 
@@ -144,6 +146,7 @@ class physical_RNN_autoreg(Base_RNN_autoreg):
         # 
         # Number of sub-grid regions
         self.nreg = cfg.nreg
+        self.using_three_regions = self.nreg==3 
         # -----------------------------------------------------------
         # 
         # --------- Moist physics options configured here ---------
@@ -292,10 +295,12 @@ class physical_RNN_autoreg(Base_RNN_autoreg):
           self.general_band_mapping  = True
           # When using separate gas optics module, include water vapor variability by sampling from sub-grid states and doing two passes? 
           self.include_qv_variability = True
+          self.include_qv_variability_det = True
+          self.include_qv_variability_det_lw=True
           # Option for using TripleClouds-style solver where fluxes are computed in each sub-grid region (nreg) and g-point,
           # then summed over the regions
           # The vertical overlap between regions is handled by a matrix (v_matrix) which is here predicted with a convolutional layer
-          self.experimental_rad       = False   
+          self.experimental_rad       = cfg.experimental_rad  # True   
           # McICA-style sampling of sub-grid cloud states for each g-point
           self.use_mcica              = cfg.use_mcica # False 
 
@@ -406,6 +411,7 @@ class physical_RNN_autoreg(Base_RNN_autoreg):
                     device=device,
                 )
               elif self.ng_sw == 112:
+                from utils import RRTMGP_GPT_BOUNDS_SW
                 W_gpt = build_e3sm_sw_band_weights(
                     band_bounds=RRTMGP_GPT_BOUNDS_SW,
                     rrtmgp_bounds=None,
@@ -413,6 +419,7 @@ class physical_RNN_autoreg(Base_RNN_autoreg):
                     device=device,
                 )
               else:
+                from utils import RRTMGP_GPT_BOUNDS_SW
                 scaled_bounds = [int(round(b * self.ng_sw / 112)) for b in RRTMGP_GPT_BOUNDS_SW]
                 W_gpt = build_e3sm_sw_band_weights(
                     band_bounds=scaled_bounds,
@@ -1044,7 +1051,7 @@ class physical_RNN_autoreg(Base_RNN_autoreg):
 
       return cldpath_liq_lw, cldpath_ice_lw, cldpath_liq_sw, cldpath_ice_sw
 
-    def _prepare_qv_subgrid(
+    def _prepare_qv_subgrid_sample_two(
         self,
         vmr_h2o_raw: torch.Tensor,
         qv_crm: torch.Tensor,
@@ -1073,7 +1080,7 @@ class physical_RNN_autoreg(Base_RNN_autoreg):
       vmr_h2o_1 = torch.sqrt(torch.sqrt(vmr_1_raw))
       vmr_h2o_2 = torch.sqrt(torch.sqrt(vmr_2_raw))
       return vmr_h2o_1, vmr_h2o_2, col_dry_1, col_dry_2
-
+    
       # # if return_p1:
       # af_sorted = torch.gather(area_frac, dim=-1, index=idx)  
       # a1 = af_sorted[..., 0:1]
@@ -1082,12 +1089,36 @@ class physical_RNN_autoreg(Base_RNN_autoreg):
       # p1 = torch.cat((torch.ones_like(vmr_h2o_top),p1),dim=0)
       # return vmr_h2o_1, vmr_h2o_2, col_dry_1, col_dry_2, p1
 
+
+    def _prepare_qv_subgrid(
+        self,
+        vmr_h2o_raw: torch.Tensor,
+        qv_crm: torch.Tensor,
+        delta_plev: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+      nlev = vmr_h2o_raw.shape[0]
+      batch_size = vmr_h2o_raw.shape[1]
+      vmr_h2o_top = vmr_h2o_raw[:self.ilev_crm]
+
+      qv_crm_clamped = torch.clamp(qv_crm, max=0.05)
+      vmr_h2o_crm = (qv_crm_clamped / (1.0 - qv_crm_clamped)) * 1.608079364
+
+      vmr_h2o_top_rep = torch.repeat_interleave(vmr_h2o_top, self.nreg, dim=-1)
+      vmr_h2o_subgrid = torch.cat((vmr_h2o_top_rep, vmr_h2o_crm), dim=0).contiguous()
+
+      col_dry_subgrid = self.get_col_dry(delta_plev, vmr_h2o_subgrid).reshape(nlev, batch_size, self.nreg)
+      col_dry_1,col_dry_2,col_dry_3 = col_dry_subgrid.chunk(3,dim=-1)
+      vmr_h2o_subgrid = torch.sqrt(torch.sqrt(vmr_h2o_subgrid))
+      vmr_h2o_1, vmr_h2o_2,vmr_h2o_3 = vmr_h2o_subgrid.chunk(3,dim=-1)
+      return vmr_h2o_1, vmr_h2o_2, vmr_h2o_3,  col_dry_1,col_dry_2,col_dry_3
+    
     def _compute_lw_planck_sources(
         self,
-        pfrac: torch.Tensor,     # [nlay, ncol, ng]
+        pfrac: torch.Tensor,     # [nlay, ncol, ng] or [nlay, ncol, ng, nreg]
         tlev: torch.Tensor,      # [nlev, ncol] or [nlev, ncol, 1]
         tlay: torch.Tensor,      # [nlay, ncol] or [nlay, ncol, 1]
         lwup_sfc: torch.Tensor,  # [ncol] or [ncol, 1]
+        area_frac: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         gopt = self.gas_optics_model_lw
         t_lev = tlev.squeeze(-1) if tlev.ndim == 3 else tlev
@@ -1097,11 +1128,11 @@ class physical_RNN_autoreg(Base_RNN_autoreg):
         use_table = self.use_existing_gas_optics_lw and (gopt.is_rrtmgp or gopt.needs_planck_table)
         pfrac_pi = torch.pi * pfrac
 
+        nlev, ncol = t_lev.shape
+        nlay = nlev-1
         if use_table:
             table = self.totplnk_ntemp_ng  # [ntemp, ng]
             ntemp, ng = table.shape
-            nlev, ncol = t_lev.shape
-            nlay = t_lay.shape[0]
             total_z = nlev + nlay + 1
 
             # up_sfc is broadband flux in W/m^2 (sigma * T_sfc^4), invert for T_sfc
@@ -1119,15 +1150,30 @@ class physical_RNN_autoreg(Base_RNN_autoreg):
 
             planck_gpt_lev = planck_all[:nlev]               # zero-copy view
             planck_gpt_lay = planck_all[nlev : nlev + nlay]  # zero-copy view
-            source_sfc = pfrac_pi[-1] * planck_all[nlev + nlay]
+            planck_gpt_sfc = planck_all[nlev + nlay]
         else:
             planck_gpt_lev = self.outgoing_lw(t_lev).unsqueeze(2)
             planck_gpt_lay = self.outgoing_lw(t_lay).unsqueeze(2)
-            source_sfc = pfrac_pi[-1] * up_sfc.unsqueeze(1)
+            planck_gpt_sfc = up_sfc.unsqueeze(1)
 
-        planck_top = pfrac_pi * planck_gpt_lev[:-1]
-        planck_bot = pfrac_pi * planck_gpt_lev[1:]
-        planck_lay = pfrac_pi * planck_gpt_lay
+        if area_frac is not None:
+          # if pfrac.ndim == 4:
+          planck_gpt_lev = planck_gpt_lev.unsqueeze(-1)
+          planck_gpt_lay = planck_gpt_lay.unsqueeze(-1)
+          planck_gpt_sfc = planck_gpt_sfc.unsqueeze(-1)
+          area_frac_toa  = torch.zeros(self.ilev_crm, ncol, self.nreg, device=pfrac.device)
+          area_frac_toa[:,:,0] = 1.0
+          af = torch.cat((area_frac_toa,area_frac),dim=0).unsqueeze(2)
+          # [nlay, ncol, ng, nreg] = pfrac[nlay,ncol,ng,nreg] * area_frac[nlay,ncol,1,nreg] source_gpt_lev[nlay, ncol, 1, 1]
+          planck_top = pfrac_pi * af * planck_gpt_lev[:-1]
+          planck_bot = pfrac_pi * af * planck_gpt_lev[1:]
+          planck_lay = pfrac_pi * af * planck_gpt_lay
+          source_sfc = pfrac_pi[-1] * af[-1]  * planck_gpt_sfc
+        else:
+          planck_top = pfrac_pi * planck_gpt_lev[:-1]
+          planck_bot = pfrac_pi * planck_gpt_lev[1:]
+          planck_lay = pfrac_pi * planck_gpt_lay
+          source_sfc = pfrac_pi[-1] * planck_gpt_sfc
 
         return planck_top, planck_bot, planck_lay, source_sfc
 
@@ -1184,15 +1230,23 @@ class physical_RNN_autoreg(Base_RNN_autoreg):
         n2o = vmr_n2o_raw
         co2 = torch.full((nlev, batch_size, 1), 388.7e-6, device=device)
 
-        if self.include_qv_variability:
-          # vmr_h2o_1, vmr_h2o_2, col_dry_1, col_dry_2, p1 = self._prepare_qv_subgrid(
-          #     vmr_h2o_raw, qv_crm, area_frac, delta_plev)
-          vmr_h2o_1, vmr_h2o_2, col_dry_1, col_dry_2 = self._prepare_qv_subgrid(
-              vmr_h2o_raw, qv_crm, area_frac, delta_plev)
+
+        if self.include_qv_variability or self.include_qv_variability_det:
+          if self.using_three_regions and self.include_qv_variability_det_lw:
+            vmr_h2o_1, vmr_h2o_2, vmr_h2o_3, col_dry_1, col_dry_2, col_dry_3  = self._prepare_qv_subgrid(
+                            vmr_h2o_raw, qv_crm, delta_plev)
+          else:
+            # vmr_h2o_1, vmr_h2o_2, col_dry_1, col_dry_2, p1 = self._prepare_qv_subgrid_sample_two(
+            #     vmr_h2o_raw, qv_crm, area_frac, delta_plev)
+            vmr_h2o_1, vmr_h2o_2, col_dry_1, col_dry_2 = self._prepare_qv_subgrid_sample_two(
+                vmr_h2o_raw, qv_crm, area_frac, delta_plev)
+
+          # Should we do something else here if experimental_rad=True?
+          # Instead of sampling different subgrid qv values using two passes with the gas optics,
+          # and sampling randmoly from the two gas optics arrays, we could call gas optics for each
+          # nreg and assign to (ng,nreg)  arrays
 
           # print("shape vmr raw", vmr_h2o_raw.shape, "1", vmr_h2o_1.shape, "area", area_frac.shape)
-        else: # These are just so TorchScript doesn't complain
-          vmr_h2o_1, vmr_h2o_2, col_dry_1, col_dry_2, p1 = vmr_h2o, vmr_h2o, col_dry, col_dry, None
 
         if self.use_e3sm_cloud_optics:
           cldpath_liq_lw, cldpath_ice_lw, cldpath_liq_sw, cldpath_ice_sw = self._sample_cloud_paths(
@@ -1201,17 +1255,15 @@ class physical_RNN_autoreg(Base_RNN_autoreg):
           x_cld = torch.empty(0, device=device)
           cldpath_nn = torch.empty(0, device=device)
         else:
-          cldpath_liq_lw = torch.empty(0, device=device)
-          cldpath_ice_lw = torch.empty(0, device=device)
-          cldpath_liq_sw = torch.empty(0, device=device)
-          cldpath_ice_sw = torch.empty(0, device=device)
+          empty = torch.empty(0, device=device)
+          cldpath_liq_lw, cldpath_ice_lw, cldpath_liq_sw, cldpath_ice_sw = empty,empty,empty,empty
           Tlay_new_crm = (Tlay_new[self.ilev_crm:] - 160.0) / 180.0
           x_cld = torch.cat((Tlay_new_crm, ice_eff_rad / 125.0, liq_eff_rad / 13.5, rnn_mem), dim=2)
           cldpath_nn = 1000.0 * (delta_plev[self.ilev_crm:] / self.g) * qn_crm
       else:
         empty = torch.empty(0, device=device)
         vmr_h2o, o3, ch4, n2o, co2 = empty, empty, empty, empty, empty
-        vmr_h2o_1, vmr_h2o_2, col_dry_1, col_dry_2 = empty, empty, empty, empty
+        vmr_h2o_1, vmr_h2o_2, vmr_h2o_3, col_dry_1, col_dry_2, col_dry_3 = empty, empty, empty, empty, empty, empty
         cldpath_liq_lw, cldpath_ice_lw, cldpath_liq_sw, cldpath_ice_sw = empty, empty, empty, empty
         x_cld, cldpath_nn,p1 = empty, empty,empty
 
@@ -1233,27 +1285,37 @@ class physical_RNN_autoreg(Base_RNN_autoreg):
       else:
         inputs_rad = torch.empty(0, device=device)
 
-      # ==================== LONGWAVE OPTICAL PROPERTIES ====================
+      # ==================== LONGWAVE GAS OPTICAL PROPERTIES ====================
       if self.use_existing_gas_optics_lw:
         zero_gases = torch.zeros(nlev, batch_size, 11, device=device)
-
-        if self.include_qv_variability:
+        # prepare gas optics inputs [nlev, batch_size, nx] - first two dimensions should be collapsed in MLP computations 
+        if self.include_qv_variability or self.include_qv_variability_det_lw:
           x_gas_1 = torch.cat((Tlay_new, log_play, vmr_h2o_1, o3, co2, ch4, n2o, zero_gases), dim=2)
           x_gas_1 = torch.relu((x_gas_1 - self.gas_optics_model_lw.xmin) / self.gas_optics_model_lw.xdiv)
           x_gas_2 = x_gas_1.clone()
           x_gas_2[:, :, 2:3] = torch.relu(
               (vmr_h2o_2 - self.gas_optics_model_lw.xmin[2:3]) / self.gas_optics_model_lw.xdiv[2:3]
           )
+          if self.using_three_regions and self.include_qv_variability_det_lw:
+              x_gas_3 = x_gas_2.clone()
+              x_gas_3[:, :, 2:3] = torch.relu(
+              (vmr_h2o_3 - self.gas_optics_model_lw.xmin[2:3]) / self.gas_optics_model_lw.xdiv[2:3]
+          )       
 
           if not torch.jit.is_scripting() and self.training and torch.is_grad_enabled() and self.add_stochastic_layer:
             tau_lw1, pfrac1 = checkpoint(self.gas_optics_model_lw, x_gas_1, col_dry_1, use_reentrant=False)
             tau_lw2, pfrac2 = checkpoint(self.gas_optics_model_lw, x_gas_2, col_dry_2, use_reentrant=False)
+            if self.using_three_regions and self.include_qv_variability_det_lw: 
+              tau_lw3, pfrac3 = checkpoint(self.gas_optics_model_lw, x_gas_3, col_dry_3, use_reentrant=False)
           else:
             tau_lw1, pfrac1 = self.gas_optics_model_lw(x_gas_1, col_dry_1)
             tau_lw2, pfrac2 = self.gas_optics_model_lw(x_gas_2, col_dry_2)
+            if self.using_three_regions and self.include_qv_variability_det_lw: 
+              tau_lw3, pfrac3 = self.gas_optics_model_lw(x_gas_3, col_dry_3)
 
           tau_lw1 = torch.clamp(tau_lw1, min=1e-8)
           tau_lw2 = torch.clamp(tau_lw2, min=1e-8)
+          if self.using_three_regions and self.include_qv_variability_det_lw: tau_lw3 = torch.clamp(tau_lw3, min=1e-8)
 
           if self.reduce_lw_gas_optics:
             pfrac1  = torch.softmax(self.gas_optics_lw_reduce2(pfrac1),dim=2)
@@ -1261,10 +1323,16 @@ class physical_RNN_autoreg(Base_RNN_autoreg):
             tau_lw1 = 0.01 * self.softplus(self.gas_optics_lw_reduce1(tau_lw1))
             tau_lw2 = 0.01 * self.softplus(self.gas_optics_lw_reduce1(tau_lw2))
 
-          mask = torch.rand_like(tau_lw1) < 0.5
-          # mask = torch.rand_like(tau_lw1) < p1    
-          tau_lw = torch.where(mask, tau_lw1, tau_lw2)
-          pfrac  = torch.where(mask, pfrac1, pfrac2)
+          if self.using_three_regions and self.include_qv_variability_det_lw: 
+            # prepare tau_lw[nlev, batch_size, self.ng_sw, self.nreg]
+            tau_lw = torch.stack((tau_lw1,tau_lw2,tau_lw3),dim=3)
+            pfrac = torch.stack((pfrac1,pfrac2,pfrac3),dim=3)
+          else:
+            # prepare tau_lw[nlev, batch_size, self.ng_sw] by sampling from the two arrays [nlev, batch_size, self.ng_sw]
+            mask = torch.rand_like(tau_lw1) < 0.5
+            # mask = torch.rand_like(tau_lw1) < p1    
+            tau_lw = torch.where(mask, tau_lw1, tau_lw2)
+            pfrac  = torch.where(mask, pfrac1, pfrac2)
         else:
           x_gas = torch.cat((Tlay_new, log_play, vmr_h2o, o3, co2, ch4, n2o, zero_gases), dim=2)
           x_gas = torch.relu((x_gas - self.gas_optics_model_lw.xmin) / self.gas_optics_model_lw.xdiv)
@@ -1286,6 +1354,8 @@ class physical_RNN_autoreg(Base_RNN_autoreg):
 
         if self.use_e3sm_cloud_optics:
           # Slingo LW liquid (0.090361 m2/g) + Ebert-Curry LW ice
+          # This scheme is GRAY - no spectral variation - probably a poor approximation but not our problem!
+          # (Should be changed if this code is applied to another emulation target than E3SM-MMF)
           tau_lw_cld = (
               cldpath_liq_lw * 0.090361
               + cldpath_ice_lw * (0.005 + 1.0 / ice_eff_rad.clamp(13.0, 130.0))
@@ -1293,11 +1363,38 @@ class physical_RNN_autoreg(Base_RNN_autoreg):
         else:
           tau_lw_cld = cldpath_nn * torch.relu(self.cloud_optics_lw(x_cld))
 
-        if not self.use_mcica and (self.nreg != self.ng_lw):
-          tau_lw_cld = torch.repeat_interleave(tau_lw_cld, self.ng_lw // self.nreg, dim=2)
+        # if self.include_qv_variability_det_lw: 
+        #   tau_lw_cld = torch.repeat_interleave(tau_lw_cld.unsqueeze(2), self.ng_lw, dim=2) # (nlev, nb, self.ng_lw, nreg) 
+        #   zeroes_lw   = torch.zeros(self.ilev_crm, batch_size, self.ng_lw, self.nreg, device=device)
+        #   tau_lw = tau_lw + torch.cat((zeroes_lw, tau_lw_cld), dim=0)
+        # else:
+        #   if not self.use_mcica and (self.nreg != self.ng_lw): 
+        #     tau_lw_cld = torch.repeat_interleave(tau_lw_cld, self.ng_lw // self.nreg, dim=2)
 
-        zeroes_lw = torch.zeros(self.ilev_crm, batch_size, self.ng_lw, device=device)
-        tau_lw = tau_lw + torch.cat((zeroes_lw, tau_lw_cld), dim=0)
+        #   zeroes_lw = torch.zeros(self.ilev_crm, batch_size, self.ng_lw, device=device)
+        #   tau_lw = tau_lw + torch.cat((zeroes_lw, tau_lw_cld), dim=0)
+
+        if self.include_qv_variability_det_lw:
+          cld_add = tau_lw_cld.unsqueeze(2)  # [nlev_crm, batch_size, 1, nreg] -> broadcasts over ng_lw
+          if not torch.is_grad_enabled():
+            tau_lw[self.ilev_crm:].add_(cld_add)
+          else:
+            tau_lw = torch.cat((tau_lw[:self.ilev_crm], tau_lw[self.ilev_crm:] + cld_add), dim=0)
+        else:
+          if not self.use_mcica and (self.nreg != self.ng_lw):
+            rep = self.ng_lw // self.nreg
+            if not torch.is_grad_enabled():
+              tau_lw[self.ilev_crm:].view(-1, batch_size, self.nreg, rep).add_(tau_lw_cld.unsqueeze(3))
+            else:
+              bot = (tau_lw[self.ilev_crm:].view(-1, batch_size, self.nreg, rep) + tau_lw_cld.unsqueeze(3)
+              ).reshape(-1, batch_size, self.ng_lw)
+              tau_lw = torch.cat((tau_lw[:self.ilev_crm], bot), dim=0)
+          else:
+            if not torch.is_grad_enabled():
+              tau_lw[self.ilev_crm:].add_(tau_lw_cld)
+            else:
+              tau_lw = torch.cat((tau_lw[:self.ilev_crm], tau_lw[self.ilev_crm:] + tau_lw_cld), dim=0)
+                
       else:
         lw_optprops = self.mlp_lw_optprops(inputs_rad).reshape(
             nlev, batch_size, self.ny_lw_optprops, self.ng_lw
@@ -1310,25 +1407,46 @@ class physical_RNN_autoreg(Base_RNN_autoreg):
       if self.use_existing_gas_optics_sw:
         # SW gas optics input order: ['tlay', 'play', 'h2o', 'o3', 'co2', 'n2o', 'ch4']
         if self.include_qv_variability:
+          if (self.experimental_rad and 
+              self.using_three_regions and 
+              self.include_qv_variability_det) and not (self.include_qv_variability_det_lw):
+            vmr_h2o_1, vmr_h2o_2, vmr_h2o_3, col_dry_1, col_dry_2, col_dry_3  = self._prepare_qv_subgrid(
+                              vmr_h2o_raw, qv_crm, delta_plev)
+
           x_gas_1 = torch.cat((Tlay_new, log_play, vmr_h2o_1, o3, co2, n2o, ch4), dim=2)
           x_gas_1 = (x_gas_1 - self.gas_optics_model_sw1.xmin) / self.gas_optics_model_sw1.xdiv
           x_gas_2 = x_gas_1.clone()
           x_gas_2[:, :, 2:3] = (vmr_h2o_2 - self.gas_optics_model_sw1.xmin[2:3]) / self.gas_optics_model_sw1.xdiv[2:3]
-
+          if self.experimental_rad and self.using_three_regions and self.include_qv_variability_det:
+            x_gas_3 = x_gas_2.clone()
+            x_gas_3[:, :, 2:3] = torch.relu(
+            (vmr_h2o_3 - self.gas_optics_model_sw1.xmin[2:3]) / self.gas_optics_model_sw1.xdiv[2:3])       
+          # else:
+          #   x_gas_3 = torch.empty(0, device=device)
+             
           if not torch.jit.is_scripting() and self.training and torch.is_grad_enabled() and self.add_stochastic_layer:
             tau_sw1      = self._run_gas_optics(self.gas_optics_model_sw1, x_gas_1, col_dry_1)
             tau_sw_scat1 = self._run_gas_optics(self.gas_optics_model_sw2, x_gas_1, col_dry_1)
             tau_sw2      = self._run_gas_optics(self.gas_optics_model_sw1, x_gas_2, col_dry_2)
             tau_sw_scat2 = self._run_gas_optics(self.gas_optics_model_sw2, x_gas_2, col_dry_2)
+            if self.experimental_rad and self.using_three_regions and self.include_qv_variability_det:
+              tau_sw3      = self._run_gas_optics(self.gas_optics_model_sw1, x_gas_3, col_dry_3)
+              tau_sw_scat3 = self._run_gas_optics(self.gas_optics_model_sw2, x_gas_3, col_dry_3)            
           else:
             tau_sw1      = self.gas_optics_model_sw1(x_gas_1, col_dry_1)
             tau_sw_scat1 = self.gas_optics_model_sw2(x_gas_1, col_dry_1)
             tau_sw2      = self.gas_optics_model_sw1(x_gas_2, col_dry_2)
             tau_sw_scat2 = self.gas_optics_model_sw2(x_gas_2, col_dry_2)
-
-          mask = torch.rand_like(tau_sw1) < 0.5
-          tau_sw      = torch.where(mask, tau_sw1, tau_sw2)
-          tau_sw_scat = torch.where(mask, tau_sw_scat1, tau_sw_scat2)
+            if self.experimental_rad and self.using_three_regions and self.include_qv_variability_det:
+              tau_sw3      = self.gas_optics_model_sw1(x_gas_3, col_dry_3)
+              tau_sw_scat3 = self.gas_optics_model_sw2(x_gas_3, col_dry_3)   
+          if self.experimental_rad and self.using_three_regions and self.include_qv_variability_det :
+            tau_sw        = torch.stack((tau_sw1,tau_sw2,tau_sw3),dim=3)
+            tau_sw_scat   = torch.stack((tau_sw_scat1,tau_sw_scat2,tau_sw_scat3),dim=3)
+          else:      
+            mask = torch.rand_like(tau_sw1) < 0.5
+            tau_sw      = torch.where(mask, tau_sw1, tau_sw2)
+            tau_sw_scat = torch.where(mask, tau_sw_scat1, tau_sw_scat2)
         else:
           x_gas = torch.cat((Tlay_new, log_play, vmr_h2o, o3, co2, n2o, ch4), dim=2)
           x_gas = (x_gas - self.gas_optics_model_sw1.xmin) / self.gas_optics_model_sw1.xdiv
@@ -1368,19 +1486,38 @@ class physical_RNN_autoreg(Base_RNN_autoreg):
           print("max min mean tau_sw_cld*ssa", tau_sw_scat_cld.max().item(), tau_sw_scat_cld.min().item(), tau_sw_scat_cld.mean().item())
           print("max min mean tau_sw_cld*ssa*g", g_tau_scat_sw_cld.max().item(), g_tau_scat_sw_cld.min().item(), g_tau_scat_sw_cld.mean().item())
 
-        if self.experimental_rad:
-          tau_sw      = tau_sw.unsqueeze(3)
-          tau_sw_scat = tau_sw_scat.unsqueeze(3)
-          zeroes_sw   = torch.zeros(self.ilev_crm, batch_size, self.ng_sw, self.nreg, device=device)
-        else:
-          zeroes_sw   = torch.zeros(self.ilev_crm, batch_size, self.ng_sw, device=device)
+        # if self.experimental_rad:
+        #   if not (self.using_three_regions and self.include_qv_variability_det):
+        #     tau_sw      = tau_sw.unsqueeze(3)
+        #     tau_sw_scat = tau_sw_scat.unsqueeze(3)
+        #   zeroes_sw   = torch.zeros(self.ilev_crm, batch_size, self.ng_sw, self.nreg, device=device)
+        # else:
+        #   zeroes_sw   = torch.zeros(self.ilev_crm, batch_size, self.ng_sw, device=device)
 
-        # Combine SW gas and cloud optical properties (gas asymmetry factor g_gas = 0)
-        tau_sw_tot        = tau_sw + torch.cat((zeroes_sw, tau_sw_cld), dim=0)
-        tau_sw_scat_tot   = torch.clamp(tau_sw_scat + torch.cat((zeroes_sw, tau_sw_scat_cld), dim=0), min=1e-9)
-        g_sw              = torch.cat((zeroes_sw, g_tau_scat_sw_cld), dim=0) / tau_sw_scat_tot
-        ssa_sw            = tau_sw_scat_tot / tau_sw_tot
-        tau_sw            = tau_sw_tot
+        # # Combine SW gas and cloud optical properties (gas asymmetry factor g_gas = 0)
+        # tau_sw_tot        = tau_sw + torch.cat((zeroes_sw, tau_sw_cld), dim=0)
+        # tau_sw_scat_tot   = torch.clamp(tau_sw_scat + torch.cat((zeroes_sw, tau_sw_scat_cld), dim=0), min=1e-9)
+        # g_sw              = torch.cat((zeroes_sw, g_tau_scat_sw_cld), dim=0) / tau_sw_scat_tot
+        # ssa_sw            = tau_sw_scat_tot / tau_sw_tot
+        # tau_sw            = tau_sw_tot
+        ilev = self.ilev_crm
+
+        if self.experimental_rad:
+            if not (self.using_three_regions and self.include_qv_variability_det):
+                tau_sw = tau_sw.unsqueeze(3).expand(-1, -1, -1, self.nreg)
+                tau_sw_scat = tau_sw_scat.unsqueeze(3).expand(-1, -1, -1, self.nreg)
+            zeroes_sw = torch.zeros(ilev, batch_size, self.ng_sw, self.nreg, device=device, dtype=tau_sw.dtype)
+        else:
+            zeroes_sw = torch.zeros(ilev, batch_size, self.ng_sw, device=device, dtype=tau_sw.dtype)
+
+        tau_top = tau_sw[:ilev]
+        tau_bot = tau_sw[ilev:] + tau_sw_cld
+        scat_top = torch.clamp(tau_sw_scat[:ilev], min=1e-9)
+        scat_bot = torch.clamp(tau_sw_scat[ilev:] + tau_sw_scat_cld, min=1e-9)
+
+        tau_sw = torch.cat((tau_top, tau_bot), dim=0)
+        g_sw = torch.cat((zeroes_sw, g_tau_scat_sw_cld / scat_bot), dim=0)
+        ssa_sw = torch.cat((scat_top / tau_top, scat_bot / tau_bot), dim=0)
       else:
         sw_optprops = self.mlp_sw_optprops2(torch.softsign(self.mlp_sw_optprops1(inputs_rad)))
         sw_optprops = sw_optprops.reshape(nlev, batch_size, self.ny_sw_optprops, self.ng_sw)
@@ -1392,7 +1529,8 @@ class physical_RNN_autoreg(Base_RNN_autoreg):
       # ==================== LONGWAVE PLANCK SOURCES ====================
       tlev = self.interpolate_tlev_batchlast(Tlay_new.squeeze(-1), play.squeeze(-1), plev.squeeze(-1))
       lwup_sfc = inputs_aux[:, 11]
-      planck_top, planck_bot, planck_lay, source_sfc = self._compute_lw_planck_sources(pfrac, tlev, Tlay_new, lwup_sfc)
+      af=area_frac if self.include_qv_variability_det_lw else None
+      planck_top, planck_bot, planck_lay, source_sfc = self._compute_lw_planck_sources(pfrac, tlev, Tlay_new, lwup_sfc, af)
 
       if self.printdebug:
         print("lup sfc min max mean", lwup_sfc.min().item(), lwup_sfc.max().item(), lwup_sfc.mean().item())
@@ -1408,9 +1546,8 @@ class physical_RNN_autoreg(Base_RNN_autoreg):
       Two-stream longwave and shortwave radiative transfer with correlated-k (or other spectral discretization)
       Arrays are structured (level, column, spectral) where we can collapse the column (batch) and spectral dims
       """
-
-      nlev, batch_size, ng = tau_lw.shape 
-      device = tau_lw.device
+      nlev, batch_size, one = delta_plev.shape
+      device = delta_plev.device
       inputs_aux =  (inputs_aux0*self.xdiv_sca) + self.xmean_sca # undo norm
 
       # -------------------------- LONGWAVE -----------------------------
@@ -1420,20 +1557,38 @@ class physical_RNN_autoreg(Base_RNN_autoreg):
 
       flux_lw_dn: Optional[torch.Tensor] = None
       flux_lw_up: Optional[torch.Tensor] = None
-
+      
+      if not torch.jit.is_scripting():
+        planck_top_2d = planck_top.view(nlev, -1)
+        planck_bot_2d = planck_bot.view(nlev, -1)
+        planck_lay_2d = planck_lay.view(nlev, -1)
+        tau_lw_2d = tau_lw.view(nlev, -1)
+        source_sfc_1d = source_sfc.view(-1)
+        emis_sfc_1d = emissivity_surf.view(-1)
+        
       for i in range(self.gauss_ds.shape[0]):
           D = self.gauss_ds[i]
           w = self.gauss_wts[i]
-          source_up, source_dn, trans_lw = reftrans_lw(
-              planck_top.view(-1), planck_bot.view(-1), tau_lw.view(-1),
-              lw_diffusivity=D, planck_fl=planck_lay.view(-1))
-  
-          # LW scattering is ignored here
-          dn, up = lw_solver_noscat_batchlast(
-              trans_lw.view(nlev, -1),
-              source_dn.view(nlev, -1), source_up.view(nlev, -1),
-              source_sfc.view(-1), emissivity_surf.view(-1))
-  
+          if torch.jit.is_scripting():
+            source_up, source_dn, trans_lw = reftrans_lw(
+                planck_top.view(-1), planck_bot.view(-1), tau_lw.view(-1),
+                lw_diffusivity=D, planck_fl=planck_lay.view(-1))
+    
+            # LW scattering is ignored here
+            dn, up = lw_solver_noscat_batchlast(
+                trans_lw.view(nlev, -1),
+                source_dn.view(nlev, -1), source_up.view(nlev, -1),
+                source_sfc.view(-1), emissivity_surf.view(-1))
+          else:
+            dn, up = lw_noscat_pade_triton(
+                  planck_top_2d,
+                  planck_bot_2d,
+                  tau_lw_2d,
+                  source_sfc_1d,
+                  emis_sfc_1d,
+                  lw_diffusivity=D,
+                  planck_fl=planck_lay_2d,
+              )
           if self.lw_num_angles_is_one:
             # weight 0.5 -> scale 1: nothing to multiply or accumulate
             flux_lw_dn, flux_lw_up = dn, up
@@ -1447,8 +1602,11 @@ class physical_RNN_autoreg(Base_RNN_autoreg):
 
       assert flux_lw_dn is not None
       assert flux_lw_up is not None
-      flux_lw_up = flux_lw_up.view(nlev+1,batch_size, self.ng_lw)
-      flux_lw_dn = flux_lw_dn.view(nlev+1,batch_size, self.ng_lw)
+      # flux_lw_up = flux_lw_up.view(nlev+1,batch_size, self.ng_lw)
+      # flux_lw_dn = flux_lw_dn.view(nlev+1,batch_size, self.ng_lw)
+      # last dimension can be either self.ng_lw or self.ng_lw*self.nreg, either way we sum this for broadband
+      flux_lw_up = flux_lw_up.view(nlev+1,batch_size, -1)
+      flux_lw_dn = flux_lw_dn.view(nlev+1,batch_size, -1)   
       # finally spectral reduction to get broadband flux
       flux_lw_up = torch.sum(flux_lw_up,dim=2) 
       flux_lw_dn = torch.sum(flux_lw_dn,dim=2)
@@ -1487,14 +1645,13 @@ class physical_RNN_autoreg(Base_RNN_autoreg):
         print("min max ssa_sw", ssa_sw.min().item(), ssa_sw.max().item(), ssa_sw.mean().item())
         print("min max g_sw", g_sw.min().item(), g_sw.max().item(), g_sw.mean().item())
 
-      ref_diff, trans_diff, ref_dir, trans_dir_diff, trans_dir_dir = calc_ref_trans_sw(mu0_rep, tau_sw, ssa_sw, g_sw)
-
-      ref_diff            = ref_diff.view(nlev, -1)
-      trans_diff          = trans_diff.view(nlev, -1)
-      ref_dir             = ref_dir.view(nlev, -1)
-      trans_dir_diff      = trans_dir_diff.view(nlev, -1)
-      trans_dir_dir       = trans_dir_dir.view(nlev, -1)
-      del tau_sw, ssa_sw, g_sw, mu0_rep
+      # ref_diff, trans_diff, ref_dir, trans_dir_diff, trans_dir_dir = calc_ref_trans_sw(mu0_rep, tau_sw, ssa_sw, g_sw)
+      # ref_diff            = ref_diff.view(nlev, -1)
+      # trans_diff          = trans_diff.view(nlev, -1)
+      # ref_dir             = ref_dir.view(nlev, -1)
+      # trans_dir_diff      = trans_dir_diff.view(nlev, -1)
+      # trans_dir_dir       = trans_dir_dir.view(nlev, -1)
+      # del tau_sw, ssa_sw, g_sw, mu0_rep
 
       incoming_toa    = inputs_aux[:,1:2]
 
@@ -1510,10 +1667,10 @@ class physical_RNN_autoreg(Base_RNN_autoreg):
       incoming_toa = incoming_toa*toa_spectral
       if self.experimental_rad:
          incoming_toa = torch.repeat_interleave(incoming_toa.unsqueeze(2),self.nreg,dim=2)
-        #  area_frac_toa = torch.repeat_interleave(area_frac[0].unsqueeze(1),self.ng_sw,dim=1)
-         area_frac_toa  = torch.zeros(batch_size, self.nreg, device=device)
-         area_frac_toa[:,0] = 1.0
-         area_frac_toa = torch.repeat_interleave(area_frac_toa.unsqueeze(1),self.ng_sw,dim=1)
+         area_frac_toa = torch.repeat_interleave(area_frac[0].unsqueeze(1),self.ng_sw,dim=1)
+        #  area_frac_toa  = torch.zeros(batch_size, self.nreg, device=device)
+        #  area_frac_toa[:,0] = 1.0
+        #  area_frac_toa = torch.repeat_interleave(area_frac_toa.unsqueeze(1),self.ng_sw,dim=1)
          incoming_toa = incoming_toa*area_frac_toa
       # print("inc toa max sum 1", incoming_toa.sum(dim=-1).max())
       incoming_toa = incoming_toa.view(-1)
@@ -1547,6 +1704,11 @@ class physical_RNN_autoreg(Base_RNN_autoreg):
       albedo_surf_diff_sw = (
           aldif + (asdif - aldif) * w_vis_2d
       )
+      if self.experimental_rad:
+         albedo_surf_diff_sw = torch.repeat_interleave(albedo_surf_diff_sw.unsqueeze(2),self.nreg,dim=2)
+         albedo_surf_dir_sw = torch.repeat_interleave(albedo_surf_dir_sw.unsqueeze(2),self.nreg,dim=2)
+         # surface_weights [2, ng]
+         surface_weights = torch.repeat_interleave(surface_weights, self.nreg, dim=1)
 
       albedo_surf_dir_sw = albedo_surf_dir_sw.reshape(-1)
       albedo_surf_diff_sw = albedo_surf_diff_sw.reshape(-1)
@@ -1597,20 +1759,31 @@ class physical_RNN_autoreg(Base_RNN_autoreg):
       #               albedo_surf_diff_sw, albedo_surf_dir_sw, ref_diff, 
       #               trans_diff, ref_dir, trans_dir_diff, trans_dir_dir, v_mat, self.nreg)
       # else:
-      flux_sw_net, surface_direct, surface_diffuse = (
-          adding_ica_sw_reduced(
-              incoming_toa,
-              albedo_surf_diff_sw,
-              albedo_surf_dir_sw,
-              ref_diff,
-              trans_diff,
-              ref_dir,
-              trans_dir_diff,
-              trans_dir_dir,
-              surface_weights,
-          )
+      # print("shape inc toa", incoming_toa.shape, "alb", albedo_surf_diff_sw.shape, "ref", ref_diff.shape, "weigh", surface_weights.shape)
+      
+      # flux_sw_net, surface_direct, surface_diffuse = (
+      #     adding_ica_sw_reduced(
+      #         incoming_toa,
+      #         albedo_surf_diff_sw,
+      #         albedo_surf_dir_sw,
+      #         ref_diff,
+      #         trans_diff,
+      #         ref_dir,
+      #         trans_dir_diff,
+      #         trans_dir_dir,
+      #         surface_weights,
+      #     )
+      # )
+      flux_sw_net, surface_direct, surface_diffuse = adding_ica_sw_fused(
+          incoming_toa,
+          albedo_surf_diff_sw,
+          albedo_surf_dir_sw,
+          mu0_rep[0].reshape(-1),
+          tau_sw.view(nlev, -1),
+          ssa_sw.view(nlev, -1),
+          g_sw.view(nlev, -1),
+          surface_weights,
       )
-
       # Rows of surface_weights were [NIR, visible].
       SOLL = surface_direct[:, 0:1]
       SOLS = surface_direct[:, 1:2]
